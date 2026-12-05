@@ -1,0 +1,125 @@
+#!/bin/sh
+# My-OS early initramfs — supports both installed root=UUID= partitions and Live ISO/USB
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /run /mnt/iso /mnt/ro /mnt/rw /mnt/ram /mnt/root
+mount -t devpts devpts /dev/pts
+mount -t tmpfs -o mode=0755 tmpfs /run
+
+TORAM=0
+DEBUG=0
+ROOT_ARG=""
+ROOT_RW="ro"
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in
+        toram) TORAM=1 ;;
+        myos_debug) DEBUG=1 ;;
+        root=*) ROOT_ARG="${arg#root=}" ;;
+        rw) ROOT_RW="rw" ;;
+        ro) ROOT_RW="ro" ;;
+    esac
+done
+
+rescue_shell() {
+    echo ""
+    echo "[My-OS initramfs] $1"
+    echo "Dropping to emergency shell. Available block devices:"
+    ls -l /dev/sr* /dev/sd* /dev/nvme* /dev/vd* /dev/mmcblk* 2>/dev/null || true
+    exec /bin/sh
+}
+
+[ "$DEBUG" = "1" ] && set -x
+
+if [ -n "$ROOT_ARG" ]; then
+    echo "My-OS: mounting installed root ($ROOT_ARG)..."
+    ROOT_DEV=""
+    ATTEMPT=0
+    while [ "$ATTEMPT" -lt 30 ] && [ -z "$ROOT_DEV" ]; do
+        case "$ROOT_ARG" in
+            UUID=*|LABEL=*)
+                ROOT_DEV="$(findfs "$ROOT_ARG" 2>/dev/null || true)"
+                ;;
+            *)
+                [ -b "$ROOT_ARG" ] && ROOT_DEV="$ROOT_ARG"
+                ;;
+        esac
+        if [ -z "$ROOT_DEV" ] || [ ! -b "$ROOT_DEV" ]; then
+            ROOT_DEV=""
+            ATTEMPT=$((ATTEMPT + 1))
+            sleep 0.3
+        fi
+    done
+
+    [ -n "$ROOT_DEV" ] || rescue_shell "Could not find installed root device ($ROOT_ARG)."
+    mount -t ext4 -o "$ROOT_RW" "$ROOT_DEV" /mnt/root || mount -o "$ROOT_RW" "$ROOT_DEV" /mnt/root || rescue_shell "Failed to mount root device $ROOT_DEV."
+else
+    echo "My-OS: locating live boot media..."
+
+    FOUND_DEV=""
+    ATTEMPT=0
+    while [ "$ATTEMPT" -lt 25 ] && [ -z "$FOUND_DEV" ]; do
+        for dev in /dev/sr* /dev/vd* /dev/sd* /dev/nvme*n*p* /dev/nvme*n* /dev/mmcblk*p* /dev/mmcblk* /dev/dm-*; do
+            [ -b "$dev" ] || continue
+            if mount -o ro "$dev" /mnt/iso 2>/dev/null; then
+                if [ -f /mnt/iso/live/my-os.marker ] && [ -f /mnt/iso/live/filesystem.squashfs ]; then
+                    FOUND_DEV="$dev"
+                    break
+                fi
+                umount /mnt/iso 2>/dev/null || true
+            fi
+        done
+        if [ -z "$FOUND_DEV" ]; then
+            ATTEMPT=$((ATTEMPT + 1))
+            sleep 0.4
+        fi
+    done
+
+    [ -n "$FOUND_DEV" ] || rescue_shell "Could not find /live/filesystem.squashfs on any attached drive or USB."
+
+    echo "My-OS: found live media on $FOUND_DEV"
+
+    SQUASH_PATH="/mnt/iso/live/filesystem.squashfs"
+    if [ "$TORAM" = "1" ]; then
+        echo "My-OS: copying root filesystem to RAM (toram)..."
+        mount -t tmpfs -o size=75% tmpfs /mnt/ram || rescue_shell "Failed to mount RAM tmpfs for toram."
+        cp "$SQUASH_PATH" /mnt/ram/filesystem.squashfs || rescue_shell "Failed copying squashfs to RAM."
+        umount /mnt/iso || true
+        SQUASH_PATH="/mnt/ram/filesystem.squashfs"
+    fi
+
+    mount -t squashfs -o ro,loop "$SQUASH_PATH" /mnt/ro || rescue_shell "Failed to mount squashfs."
+
+    mount -t tmpfs -o mode=0755,size=50% tmpfs /mnt/rw || rescue_shell "Failed to mount writable tmpfs overlay."
+    mkdir -p /mnt/rw/upper /mnt/rw/work
+
+    mount -t overlay overlay \
+        -o lowerdir=/mnt/ro,upperdir=/mnt/rw/upper,workdir=/mnt/rw/work \
+        /mnt/root || rescue_shell "Failed to mount overlayfs root."
+
+    mkdir -p /run/live/medium /run/live/overlay
+    printf "%s\n" "$FOUND_DEV" > /run/live/medium_dev
+fi
+
+mkdir -p /mnt/root/dev /mnt/root/proc /mnt/root/sys /mnt/root/run
+mount --move /dev /mnt/root/dev
+mount --move /proc /mnt/root/proc
+mount --move /sys /mnt/root/sys
+mount --move /run /mnt/root/run
+
+if [ -n "${FOUND_DEV:-}" ]; then
+    mkdir -p /mnt/root/run/live/medium
+    mount --move /mnt/iso /mnt/root/run/live/medium 2>/mnt/root/run/live/mount.log || \
+        mount --bind /mnt/iso /mnt/root/run/live/medium 2>>/mnt/root/run/live/mount.log || \
+        mount -o ro "$FOUND_DEV" /mnt/root/run/live/medium 2>>/mnt/root/run/live/mount.log || true
+fi
+
+if [ ! -x /mnt/root/sbin/init ]; then
+    rescue_shell "Missing /sbin/init inside root filesystem."
+fi
+
+echo "My-OS: switching to systemd..."
+exec switch_root /mnt/root /sbin/init

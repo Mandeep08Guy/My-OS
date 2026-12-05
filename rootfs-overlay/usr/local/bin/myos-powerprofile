@@ -1,0 +1,66 @@
+#!/bin/sh
+# My-OS Power Profile helper (invoked cleanly via pkexec + org.myos.power.profile)
+set -e
+ACTION="${1:-get}"
+MODE="${2:-balanced}"
+STATE_FILE="/etc/myos_power_profile"
+
+case "$ACTION" in
+    get)
+        if [ -f "$STATE_FILE" ]; then
+            cat "$STATE_FILE"
+        else
+            echo "balanced"
+        fi
+        ;;
+    set)
+        case "$MODE" in
+            powersave)
+                GOV="powersave"
+                PPD="power-saver"
+                ;;
+            balanced)
+                GOV="schedutil"
+                PPD="balanced"
+                ;;
+            performance)
+                GOV="performance"
+                PPD="performance"
+                ;;
+            *)
+                echo "Invalid mode: $MODE" >&2
+                exit 1
+                ;;
+        esac
+        if command -v powerprofilesctl >/dev/null 2>&1; then
+            powerprofilesctl set "$PPD" >/dev/null 2>&1 || true
+        fi
+        for gov_file in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+            [ -w "$gov_file" ] || continue
+            avail_file="$(dirname "$gov_file")/scaling_available_governors"
+            chosen="$GOV"
+            if [ -r "$avail_file" ] && ! grep -qw "$GOV" "$avail_file"; then
+                if [ "$MODE" = "balanced" ] && grep -qw "ondemand" "$avail_file"; then
+                    chosen="ondemand"
+                elif [ "$MODE" = "balanced" ] && grep -qw "powersave" "$avail_file"; then
+                    chosen="powersave"
+                elif [ "$MODE" = "performance" ] && grep -qw "schedutil" "$avail_file"; then
+                    chosen="schedutil"
+                else
+                    chosen=""
+                fi
+            fi
+            [ -n "$chosen" ] && printf "%s\n" "$chosen" > "$gov_file" 2>/dev/null || true
+        done
+        if [ -w /sys/devices/system/cpu/intel_pstate/no_turbo ]; then
+            [ "$MODE" = "powersave" ] && echo 1 > /sys/devices/system/cpu/intel_pstate/no_turbo 2>/dev/null || echo 0 > /sys/devices/system/cpu/intel_pstate/no_turbo 2>/dev/null || true
+        fi
+        printf "%s\n" "$MODE" > "$STATE_FILE"
+        chmod 0644 "$STATE_FILE"
+        echo "$MODE"
+        ;;
+    *)
+        echo "Usage: myos-powerprofile [get|set powersave|balanced|performance]" >&2
+        exit 1
+        ;;
+esac

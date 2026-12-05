@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""My-OS Capture — Neo-Brutalist Screenshot & MP4 Screen Recorder."""
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, "/usr/local/lib")
+try:
+    from myos_scale import scale_css
+except Exception:
+    scale_css = lambda s, _=None: s
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gtk
+
+HOME = os.path.expanduser("~")
+CFG_DIR = os.path.join(HOME, ".config", "myos")
+REC_PID = f"/tmp/myos-rec-{os.getuid()}.pid"
+STYLES_JSON = "/usr/share/myos/styles.json"
+
+
+def load_style() -> dict:
+    with open(STYLES_JSON, "r", encoding="utf-8") as f:
+        styles = json.load(f)
+    p = os.path.join(CFG_DIR, "style")
+    name = open(p, encoding="utf-8").read().strip() if os.path.exists(p) else "bauhaus-paper"
+    return styles.get(name, styles["bauhaus-paper"])
+
+
+def notify(title: str, msg: str) -> None:
+    subprocess.run(["notify-send", "-a", "MY-OS", "-u", "low", "-h", "string:x-dunst-stack-tag:cap", title, msg], check=False)
+
+
+def copy_png_clipboard(path: str) -> None:
+    if os.path.exists(path):
+        subprocess.run(["xclip", "-selection", "clipboard", "-t", "image/png", "-i", path], check=False)
+
+
+def take_full() -> None:
+    os.makedirs(os.path.join(HOME, "Pictures"), exist_ok=True)
+    out = os.path.join(HOME, "Pictures", f"shot_{time.strftime('%Y%m%d_%H%M%S')}.png")
+    rc = subprocess.run(["maim", out], check=False).returncode
+    if rc == 0:
+        subprocess.Popen(["myos-sound", "capture"])
+        copy_png_clipboard(out)
+        notify("SCREENSHOT", os.path.basename(out))
+
+
+def take_region() -> None:
+    os.makedirs(os.path.join(HOME, "Pictures"), exist_ok=True)
+    out = os.path.join(HOME, "Pictures", f"shot_{time.strftime('%Y%m%d_%H%M%S')}.png")
+    rc = subprocess.run(["maim", "-s", out], check=False).returncode
+    if rc == 0 and os.path.exists(out):
+        subprocess.Popen(["myos-sound", "capture"])
+        copy_png_clipboard(out)
+        notify("REGION SHOT", os.path.basename(out))
+
+
+def take_window() -> None:
+    os.makedirs(os.path.join(HOME, "Pictures"), exist_ok=True)
+    out = os.path.join(HOME, "Pictures", f"shot_{time.strftime('%Y%m%d_%H%M%S')}.png")
+    sel = subprocess.run(["slop", "-f", "%i"], capture_output=True, text=True, check=False)
+    wid = sel.stdout.strip()
+    if sel.returncode == 0 and wid:
+        rc = subprocess.run(["maim", "-i", wid, out], check=False).returncode
+        if rc == 0 and os.path.exists(out):
+            subprocess.Popen(["myos-sound", "capture"])
+            copy_png_clipboard(out)
+            notify("WINDOW SHOT", os.path.basename(out))
+
+
+def is_recording() -> int | None:
+    if os.path.exists(REC_PID):
+        try:
+            pid = int(open(REC_PID, encoding="utf-8").read().strip())
+            os.kill(pid, 0)
+            return pid
+        except (OSError, ValueError):
+            try:
+                os.remove(REC_PID)
+            except OSError:
+                pass
+    return None
+
+
+def toggle_record() -> None:
+    pid = is_recording()
+    if pid is not None:
+        os.kill(pid, signal.SIGINT)
+        try:
+            os.remove(REC_PID)
+        except OSError:
+            pass
+        notify("RECORDING", "SAVED TO ~/Videos")
+        return
+    os.makedirs(os.path.join(HOME, "Videos"), exist_ok=True)
+    out = os.path.join(HOME, "Videos", f"rec_{time.strftime('%Y%m%d_%H%M%S')}.mp4")
+    res = subprocess.run(["xrandr", "--current"], capture_output=True, text=True, check=False).stdout
+    geom = "1280x800"
+    for line in res.splitlines():
+        if "*" in line:
+            geom = line.strip().split()[0]
+            break
+    proc = subprocess.Popen(
+        [
+            "ffmpeg", "-y", "-f", "x11grab", "-framerate", "25",
+            "-video_size", geom, "-i", os.environ.get("DISPLAY", ":0"),
+            "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", out,
+        ],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+    )
+    with open(REC_PID, "w", encoding="utf-8") as f:
+        f.write(str(proc.pid))
+    notify("RECORDING", f"STARTED ({geom})")
+
+
+class CaptureBar(Gtk.Window):
+    def __init__(self) -> None:
+        super().__init__(title="MY-OS // CAPTURE")
+        self.st = load_style()
+        self.set_resizable(False)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_keep_above(True)
+        self.apply_css()
+        self.connect("key-press-event", lambda _w, ev: Gtk.main_quit() if ev.keyval == Gdk.KEY_Escape else False)
+        self.connect("destroy", Gtk.main_quit)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        box.get_style_context().add_class("cap-box")
+        self.add(box)
+
+        for label, fn in [("FULL", take_full), ("REGION", take_region), ("WINDOW", take_window)]:
+            b = Gtk.Button(label=label)
+            b.connect("clicked", lambda _b, cb=fn: self.run_shot(cb))
+            box.pack_start(b, False, False, 0)
+
+        rec_lbl = "STOP REC" if is_recording() is not None else "RECORD"
+        rec_b = Gtk.Button(label=rec_lbl)
+        rec_b.get_style_context().add_class("btn-danger")
+        rec_b.connect("clicked", lambda *_: (toggle_record(), Gtk.main_quit()))
+        box.pack_start(rec_b, False, False, 0)
+        self.show_all()
+
+    def apply_css(self) -> None:
+        st = self.st
+        css = f"""
+        * {{ border-radius: 0px; font-family: "JetBrains Mono", monospace; }}
+        .cap-box {{ background: {st["surface"]}; padding: 10px; }}
+        button {{ background: {st["bg"]}; color: {st["ink"]}; border: 2px solid {st["ink"]}; padding: 8px 14px; font-weight: 700; font-size: 11px; }}
+        button:hover {{ background: {st["accent"]}; color: #121212; }}
+        .btn-danger {{ background: {st["primary"]}; color: #FFFFFF; }}
+        """
+        prov = Gtk.CssProvider()
+        prov.load_from_data(scale_css(css).encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def run_shot(self, fn) -> None:
+        self.hide()
+        while Gtk.events_pending():
+            Gtk.main_iteration()
+        time.sleep(0.25)
+        fn()
+        Gtk.main_quit()
+
+
+if __name__ == "__main__":
+    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    if arg == "full":
+        take_full()
+    elif arg == "region":
+        take_region()
+    elif arg == "window":
+        take_window()
+    elif arg == "rec":
+        toggle_record()
+    else:
+        CaptureBar()
+        Gtk.main()

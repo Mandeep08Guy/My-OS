@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Apply saved Mouse & Touchpad libinput settings cleanly via xinput."""
+import json
+import os
+import re
+import subprocess
+
+HOME = os.path.expanduser("~")
+INPUT_JSON = os.path.join(HOME, ".config", "myos", "input.json")
+
+DEFAULT_INPUT = {
+    "mouse": {"speed": 0.0, "natural_scroll": False, "flat_accel": False, "left_handed": False},
+    "touchpad": {"speed": 0.15, "tap": True, "natural_scroll": False, "dwt": True},
+}
+
+
+def load_input_cfg() -> dict:
+    if os.path.exists(INPUT_JSON):
+        try:
+            d = json.load(open(INPUT_JSON, "r", encoding="utf-8"))
+            for k in ("mouse", "touchpad"):
+                merged = dict(DEFAULT_INPUT[k])
+                merged.update(d.get(k, {}))
+                d[k] = merged
+            return d
+        except Exception:
+            pass
+    return json.loads(json.dumps(DEFAULT_INPUT))
+
+
+def save_input_cfg(cfg: dict) -> None:
+    os.makedirs(os.path.dirname(INPUT_JSON), exist_ok=True)
+    with open(INPUT_JSON, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(cfg, f, indent=2)
+
+
+def detect_pointers() -> tuple[list[str], list[str]]:
+    res = subprocess.run(["xinput", "list", "--short"], capture_output=True, text=True, check=False)
+    touchpads, mice = [], []
+    tp_re = re.compile(r"touchpad|trackpad|synaptics|elan|alps|bcm5974|magic", re.I)
+    for line in res.stdout.splitlines():
+        if "slave  pointer" not in line or "XTEST" in line:
+            continue
+        m = re.search(r"id=(\d+)", line)
+        if not m:
+            continue
+        did = m.group(1)
+        if tp_re.search(line):
+            touchpads.append(did)
+        else:
+            mice.append(did)
+    return mice, touchpads
+
+
+def set_prop(did: str, prop: str, *vals: str) -> None:
+    subprocess.run(["xinput", "set-prop", did, prop, *vals], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def apply_all(cfg: dict | None = None) -> None:
+    if cfg is None:
+        cfg = load_input_cfg()
+    mice, touchpads = detect_pointers()
+    m = cfg["mouse"]
+    for did in mice:
+        set_prop(did, "libinput Accel Speed", f"{float(m['speed']):.2f}")
+        set_prop(did, "libinput Natural Scrolling Enabled", "1" if m["natural_scroll"] else "0")
+        set_prop(did, "libinput Left Handed Enabled", "1" if m["left_handed"] else "0")
+        if m["flat_accel"]:
+            set_prop(did, "libinput Accel Profile Enabled", "0", "1")
+        else:
+            set_prop(did, "libinput Accel Profile Enabled", "1", "0")
+
+    t = cfg["touchpad"]
+    for did in touchpads:
+        set_prop(did, "libinput Accel Speed", f"{float(t['speed']):.2f}")
+        set_prop(did, "libinput Tapping Enabled", "1" if t["tap"] else "0")
+        set_prop(did, "libinput Natural Scrolling Enabled", "1" if t["natural_scroll"] else "0")
+        set_prop(did, "libinput Disable While Typing Enabled", "1" if t["dwt"] else "0")
+
+
+if __name__ == "__main__":
+    apply_all()

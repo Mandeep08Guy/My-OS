@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Switch active getty@tty1 target to another valid local account or ephemeral Guest Mode."""
+import glob
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+
+AUTOLOGIN_CONF = "/etc/systemd/system/getty@tty1.service.d/autologin.conf"
+PRIMARY_FILE = "/etc/myos_primary_user"
+MULTIUSER_FILE = "/etc/myos_multiuser"
+
+
+def is_multiuser_enabled() -> bool:
+    if os.path.exists(MULTIUSER_FILE):
+        try:
+            return open(MULTIUSER_FILE, "r", encoding="utf-8").read().strip().lower() != "off"
+        except OSError:
+            pass
+    return True
+
+
+def current_autologin() -> str:
+    if os.path.exists(AUTOLOGIN_CONF):
+        m = re.search(r"--autologin\s+(\S+)", open(AUTOLOGIN_CONF, "r", encoding="utf-8").read())
+        if m:
+            return m.group(1).strip()
+    return ""
+
+
+def write_autologin(uname: str) -> None:
+    os.makedirs(os.path.dirname(AUTOLOGIN_CONF), exist_ok=True)
+    with open(AUTOLOGIN_CONF, "w", encoding="utf-8", newline="\n") as f:
+        f.write(
+            "[Service]\n"
+            "ExecStart=\n"
+            f"ExecStart=-/sbin/agetty --autologin {uname} --noclear %I $TERM\n"
+        )
+    subprocess.run(["systemctl", "daemon-reload"], check=False)
+
+
+def prepare_guest_session() -> None:
+    cur = current_autologin()
+    if cur and cur != "guest" and os.path.isdir(f"/home/{cur}"):
+        with open(PRIMARY_FILE, "w", encoding="utf-8", newline="\n") as f:
+            f.write(cur + "\n")
+        os.chmod(PRIMARY_FILE, 0o644)
+
+    if subprocess.run(["id", "guest"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+        subprocess.run(
+            ["useradd", "-M", "-d", "/home/guest", "-s", "/bin/bash", "-G", "audio,video,netdev,plugdev,render,bluetooth", "guest"],
+            check=True,
+        )
+        subprocess.run(["usermod", "-L", "guest"], check=False)
+
+    subprocess.run(["pkill", "-u", "guest"], check=False)
+    shutil.rmtree("/home/guest", ignore_errors=True)
+    if os.path.isdir("/etc/skel"):
+        shutil.copytree("/etc/skel", "/home/guest", symlinks=True)
+    else:
+        os.makedirs("/home/guest", exist_ok=True)
+
+    cfg_dir = "/home/guest/.config/myos"
+    os.makedirs(cfg_dir, exist_ok=True)
+    with open(os.path.join(cfg_dir, "boot_auth"), "w", encoding="utf-8", newline="\n") as f:
+        f.write("off\n")
+    with open(os.path.join(cfg_dir, "startup.json"), "w", encoding="utf-8", newline="\n") as f:
+        f.write("[]\n")
+
+    env = {
+        "HOME": "/home/guest",
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "DISPLAY": "",
+    }
+    subprocess.run(
+        ["/usr/bin/python3", "/usr/local/bin/myos-style", "apply", "bauhaus-paper", "bottom"],
+        env=env,
+        check=False,
+    )
+    subprocess.run(["chown", "-R", "guest:guest", "/home/guest"], check=False)
+    os.chmod("/home/guest", 0o700)
+    write_autologin("guest")
+
+
+def _boot_restore_sync() -> None:
+    cur = current_autologin()
+    if cur == "guest":
+        tgt = ""
+        if os.path.exists(PRIMARY_FILE):
+            try:
+                tgt = open(PRIMARY_FILE, "r", encoding="utf-8").read().strip()
+            except OSError:
+                tgt = ""
+        if not tgt or not re.match(r"^[a-z_][a-z0-9_-]{0,30}$", tgt):
+            tgt = "user"
+        write_autologin(tgt)
+    shutil.rmtree("/home/guest", ignore_errors=True)
+
+
+def _cleanup_guest_sync() -> None:
+    time.sleep(0.3)
+    try:
+        # Stop getty@tty1 FIRST so systemd cannot auto-respawn while guest session exits
+        subprocess.run(["systemctl", "stop", "getty@tty1.service"], check=False)
+        subprocess.run(["loginctl", "terminate-user", "guest"], check=False)
+        for _ in range(15):
+            if subprocess.run(["pgrep", "-u", "guest"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+                break
+            time.sleep(0.25)
+        subprocess.run(["pkill", "-9", "-u", "guest"], check=False)
+        time.sleep(0.25)
+        for mnt in glob.glob("/run/user/*/gvfs"):
+            subprocess.run(["umount", "-l", mnt], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        shutil.rmtree("/home/guest", ignore_errors=True)
+    finally:
+        subprocess.run(["systemctl", "daemon-reload"], check=False)
+        subprocess.run(["systemctl", "restart", "getty@tty1.service"], check=False)
+
+
+def main() -> None:
+    if os.geteuid() != 0:
+        raise SystemExit("Root required")
+    target = (sys.argv[1] if len(sys.argv) >= 2 else "").strip()
+    if target == "_boot-restore":
+        _boot_restore_sync()
+        return
+    if target == "_cleanup-guest":
+        _cleanup_guest_sync()
+        return
+    if not target or not re.match(r"^[a-z_][a-z0-9_-]{0,30}$", target):
+        raise SystemExit("Invalid username")
+
+    cur = current_autologin()
+    exiting_guest = (cur == "guest" or os.path.isdir("/home/guest")) and target != "guest"
+    if not exiting_guest and not is_multiuser_enabled():
+        raise SystemExit("Multi-user mode is turned off in Settings")
+
+    if target == "guest":
+        prepare_guest_session()
+        return
+
+    valid_users = set()
+    for line in open("/etc/passwd", "r", encoding="utf-8"):
+        parts = line.strip().split(":")
+        if len(parts) >= 3 and 1000 <= int(parts[2]) < 60000 and parts[0] not in ("nobody", "guest"):
+            valid_users.add(parts[0])
+    if target not in valid_users:
+        raise SystemExit(f"Unknown human user: {target}")
+
+    if exiting_guest:
+        # Ensure returning from Guest Mode requires password even if owner normally skips boot_auth
+        flag_p = f"/run/myos_force_auth_{target}"
+        with open(flag_p, "w", encoding="utf-8") as f:
+            f.write("1\n")
+        os.chmod(flag_p, 0o644)
+        # Update autologin target FIRST before terminating any guest session process
+        write_autologin(target)
+        has_guest_procs = (
+            subprocess.run(["pgrep", "-u", "guest"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        )
+        if has_guest_procs:
+            unit = f"myos-exit-guest-{os.getpid()}-{int(time.time())}"
+            res = subprocess.run(
+                ["systemd-run", "--collect", "--no-block", f"--unit={unit}", "--quiet", "/usr/local/bin/myos-switch-user", "_cleanup-guest"],
+                check=False,
+            )
+            if res.returncode != 0:
+                subprocess.Popen(
+                    ["/usr/local/bin/myos-switch-user", "_cleanup-guest"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                )
+        else:
+            shutil.rmtree("/home/guest", ignore_errors=True)
+        return
+
+    write_autologin(target)
+
+
+if __name__ == "__main__":
+    main()

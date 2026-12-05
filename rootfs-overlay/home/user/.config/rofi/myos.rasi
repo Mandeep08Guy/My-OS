@@ -1,0 +1,87 @@
+* {
+    bg: #F6F2E8;
+    bg-alt: #EAE5D7;
+    fg: #121212;
+    fg-muted: #5C584F;
+    ochre: #E6A817;
+    red: #DC3B26;
+
+    background-color: transparent;
+    text-color: @fg;
+    margin: 0;
+    padding: 0;
+}
+
+window {
+    width: 540px;
+    background-color: @bg;
+    border: 3px solid;
+    border-color: @fg;
+    border-radius: 0px;
+    padding: 12px;
+}
+
+mainbox {
+    spacing: 10px;
+    children: [ inputbar, listview, mode-switcher ];
+}
+
+inputbar {
+    background-color: @bg-alt;
+    border: 2px solid;
+    border-color: @fg;
+    border-radius: 0px;
+    padding: 8px 10px;
+    spacing: 8px;
+    children: [ prompt, entry ];
+}
+
+prompt {
+    text-color: @red;
+    font: "JetBrains Mono Bold 11";
+}
+
+entry {
+    placeholder: "SEARCH APPS, CMD & FILES";
+    placeholder-color: @fg-muted;
+}
+
+listview {
+    lines: 9;
+    columns: 1;
+    fixed-height: true;
+    scrollbar: false;
+    spacing: 4px;
+}
+
+element {
+    padding: 7px 10px;
+    border: 1px solid;
+    border-color: transparent;
+    border-radius: 0px;
+    spacing: 10px;
+}
+
+element selected.normal {
+    background-color: @ochre;
+    border: 2px solid;
+    border-color: @fg;
+    text-color: #121212;
+}
+
+element-icon { size: 20px; }
+element-text { vertical-align: 0.5; }
+
+mode-switcher { spacing: 6px; }
+button {
+    padding: 5px 8px;
+    background-color: @bg-alt;
+    border: 1px solid;
+    border-color: @fg;
+    font: "JetBrains Mono Bold 9";
+}
+button selected.normal {
+    background-color: @ochre;
+    text-color: #121212;
+    border: 2px solid;
+}

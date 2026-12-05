@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""My-OS privileged administrative helper executed via pkexec/sudo for GUI Settings & .deb install."""
+import glob
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+
+def require_root() -> None:
+    if os.geteuid() != 0:
+        raise SystemExit("myos-admin must run as root (via pkexec/sudo)")
+
+
+def caller_username() -> str:
+    for env_k in ("PKEXEC_UID", "SUDO_UID"):
+        val = os.environ.get(env_k, "").strip()
+        if val.isdigit() and int(val) > 0:
+            try:
+                return pwd.getpwuid(int(val)).pw_name
+            except KeyError:
+                return ""
+    return "root"
+
+
+def primary_user() -> str:
+    pm = "/etc/myos_primary_user"
+    if os.path.exists(pm):
+        try:
+            cand = open(pm, "r", encoding="utf-8").read().strip()
+            if cand and subprocess.run(["id", cand], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                return cand
+        except OSError:
+            pass
+    humans = human_users()
+    return humans[0] if humans else "user"
+
+
+def require_primary_owner() -> None:
+    caller = caller_username()
+    owner = primary_user()
+    if caller not in ("root", owner):
+        raise SystemExit(f"Only primary owner account ({owner}) may manage users or roles")
+
+
+def valid_username(name: str) -> str:
+    if not name or name in ("root", "daemon", "bin", "sys", "nobody", "guest"):
+        raise SystemExit(f"Reserved username: {name}")
+    if not re.match(r"^[a-z_][a-z0-9_-]{0,30}$", name):
+        raise SystemExit("Invalid username syntax")
+    return name
+
+
+def valid_hostname(host: str) -> str:
+    if not host or not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$", host):
+        raise SystemExit("Invalid hostname syntax")
+    return host
+
+
+def valid_password(pw: str) -> str:
+    if not pw or not all(32 <= ord(c) <= 126 for c in pw):
+        raise SystemExit("Password must use printable ASCII characters only")
+    return pw
+
+
+def cmd_hostname(host: str) -> None:
+    host = valid_hostname(host.strip())
+    with open("/etc/hostname", "w", encoding="utf-8", newline="\n") as f:
+        f.write(host + "\n")
+    hosts_lines = []
+    if os.path.exists("/etc/hosts"):
+        for line in open("/etc/hosts", "r", encoding="utf-8").read().splitlines():
+            if line.strip().startswith("127.0.1.1"):
+                continue
+            hosts_lines.append(line)
+    if not any(l.strip().startswith("127.0.0.1") for l in hosts_lines):
+        hosts_lines.insert(0, "127.0.0.1 localhost")
+    hosts_lines.append(f"127.0.1.1 {host}")
+    with open("/etc/hosts", "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(hosts_lines) + "\n")
+    subprocess.run(["hostnamectl", "set-hostname", host], check=False)
+
+
+def cmd_timezone(tz: str) -> None:
+    tz = tz.strip()
+    if not tz or ".." in tz or not os.path.exists(f"/usr/share/zoneinfo/{tz}"):
+        raise SystemExit(f"Unknown timezone: {tz}")
+    with open("/etc/timezone", "w", encoding="utf-8", newline="\n") as f:
+        f.write(tz + "\n")
+    if os.path.lexists("/etc/localtime"):
+        os.unlink("/etc/localtime")
+    os.symlink(f"/usr/share/zoneinfo/{tz}", "/etc/localtime")
+    subprocess.run(["timedatectl", "set-timezone", tz], check=False)
+
+
+def cmd_ntp(state: str) -> None:
+    val = "true" if state.lower() in ("1", "on", "true", "yes") else "false"
+    subprocess.run(["timedatectl", "set-ntp", val], check=True)
+
+
+def cmd_datetime(date_str: str, time_str: str) -> None:
+    date_s = date_str.strip()
+    time_s = time_str.strip()
+    if len(time_s.split(":")) == 2:
+        time_s += ":00"
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_s) or not re.match(r"^\d{2}:\d{2}:\d{2}$", time_s):
+        raise SystemExit("Invalid date/time format (expected YYYY-MM-DD HH:MM:SS)")
+    subprocess.run(["timedatectl", "set-ntp", "false"], check=False)
+    res = subprocess.run(["timedatectl", "set-time", f"{date_s} {time_s}"], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        subprocess.run(["date", "-s", f"{date_s} {time_s}"], check=True)
+    subprocess.run(["hwclock", "--systohc"], check=False)
+
+
+def cmd_camera(state: str) -> None:
+    import glob
+    off = state.strip().lower() in ("off", "0", "false", "block", "disable")
+    mod_conf = "/etc/modprobe.d/myos-camera.conf"
+    flag = "/etc/myos_camera_off"
+    os.makedirs("/etc/modprobe.d", exist_ok=True)
+    if off:
+        with open(mod_conf, "w", encoding="utf-8", newline="\n") as f:
+            f.write("blacklist uvcvideo\ninstall uvcvideo /bin/true\n")
+        with open(flag, "w", encoding="utf-8") as f:
+            f.write("off\n")
+        subprocess.run(["modprobe", "-r", "uvcvideo"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        for dev in glob.glob("/dev/video*"):
+            try:
+                os.chmod(dev, 0o000)
+            except OSError:
+                pass
+    else:
+        if os.path.exists(mod_conf):
+            os.remove(mod_conf)
+        if os.path.exists(flag):
+            os.remove(flag)
+        subprocess.run(["modprobe", "uvcvideo"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        for dev in glob.glob("/dev/video*"):
+            try:
+                os.chmod(dev, 0o660)
+            except OSError:
+                pass
+
+
+def cmd_passwd(uname: str, pw: str) -> None:
+    uname = valid_username(uname.strip())
+    pw = valid_password(pw)
+    subprocess.run(["chpasswd"], input=f"{uname}:{pw}\n", text=True, check=True)
+    cfg = f"/home/{uname}/.config/myos"
+    if os.path.isdir(f"/home/{uname}"):
+        os.makedirs(cfg, exist_ok=True)
+        with open(os.path.join(cfg, ".pw_changed"), "w", encoding="utf-8") as f:
+            f.write("1\n")
+        shutil.chown(cfg, uname, uname)
+        shutil.chown(os.path.join(cfg, ".pw_changed"), uname, uname)
+
+
+def cmd_adduser(uname: str, pw: str, is_admin: str, style: str = "bauhaus-paper", dock: str = "bottom") -> None:
+    uname = valid_username(uname.strip())
+    pw = valid_password(pw)
+    if subprocess.run(["id", uname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+        raise SystemExit(f"User already exists: {uname}")
+    if os.path.exists("/etc/group"):
+        for line in open("/etc/group", "r", encoding="utf-8", errors="ignore"):
+            if line.split(":", 1)[0].strip() == uname:
+                raise SystemExit(f"Username conflicts with system group: {uname}")
+    groups = "audio,video,netdev,plugdev,render,bluetooth"
+    if is_admin in ("1", "true", "yes"):
+        groups = "sudo," + groups
+    subprocess.run(["useradd", "-m", "-s", "/bin/bash", "-G", groups, uname], check=True)
+    cmd_passwd(uname, pw)
+    home_u = f"/home/{uname}"
+    if os.path.isdir(home_u):
+        # Fresh baseline: always clear per-user startup/apps/caches and keep home isolated (0700)
+        for sub in (".local/share/applications", ".local/myos-apps", ".cache"):
+            sp = os.path.join(home_u, sub)
+            if os.path.isdir(sp):
+                shutil.rmtree(sp, ignore_errors=True)
+        cfg_d = os.path.join(home_u, ".config", "myos")
+        os.makedirs(cfg_d, exist_ok=True)
+        with open(os.path.join(cfg_d, "startup.json"), "w", encoding="utf-8", newline="\n") as f:
+            f.write("[]\n")
+        if re.match(r"^[a-z0-9-]+$", style):
+            env = {
+                "HOME": home_u,
+                "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "DISPLAY": "",
+            }
+            subprocess.run(
+                ["/usr/bin/python3", "/usr/local/bin/myos-style", "apply", style, dock],
+                env=env,
+                check=False,
+            )
+        subprocess.run(["chown", "-R", f"{uname}:{uname}", home_u], check=False)
+        os.chmod(home_u, 0o700)
+
+
+def human_users() -> list[str]:
+    users = []
+    for line in open("/etc/passwd", "r", encoding="utf-8"):
+        parts = line.strip().split(":")
+        if len(parts) >= 3:
+            uid = int(parts[2])
+            if 1000 <= uid < 60000 and parts[0] not in ("nobody", "guest"):
+                users.append(parts[0])
+    return users
+
+
+def cmd_deluser(uname: str) -> None:
+    require_primary_owner()
+    uname = valid_username(uname.strip())
+    if uname == primary_user():
+        raise SystemExit(f"Cannot delete primary owner account: {uname}")
+    all_u = human_users()
+    if len(all_u) <= 1:
+        raise SystemExit("Cannot delete the sole user account")
+    subprocess.run(["pkill", "-u", uname], check=False)
+    subprocess.run(["userdel", "-r", uname], check=True)
+
+
+def cmd_setrole(uname: str, is_admin: str) -> None:
+    require_primary_owner()
+    uname = valid_username(uname.strip())
+    if uname == primary_user() and is_admin not in ("1", "true", "yes"):
+        raise SystemExit(f"Primary owner account ({uname}) cannot be demoted")
+    if is_admin in ("1", "true", "yes"):
+        subprocess.run(["usermod", "-aG", "sudo", uname], check=True)
+    else:
+        subprocess.run(["gpasswd", "-d", uname, "sudo"], check=False)
+
+
+def cmd_autologin(uname: str) -> None:
+    uname = valid_username(uname.strip())
+    path = "/etc/systemd/system/getty@tty1.service.d/autologin.conf"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(
+            "[Service]\n"
+            "ExecStart=\n"
+            f"ExecStart=-/sbin/agetty --autologin {uname} --noclear %I $TERM\n"
+        )
+    subprocess.run(["systemctl", "daemon-reload"], check=False)
+
+
+def cmd_install_deb(deb_path: str) -> None:
+    if not deb_path.endswith(".deb") or not os.path.isfile(deb_path):
+        raise SystemExit(f"Invalid .deb package: {deb_path}")
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    lists_dir = "/var/lib/apt/lists"
+    has_lists = os.path.isdir(lists_dir) and any("_Packages" in x for x in os.listdir(lists_dir))
+    if not has_lists:
+        subprocess.run(["apt-get", "update"], env=env, check=False)
+    res = subprocess.run(["apt-get", "install", "-y", "--allow-downgrades", deb_path], env=env, check=False)
+    if res.returncode != 0:
+        raise SystemExit(res.returncode)
+    subprocess.run(["update-desktop-database", "/usr/share/applications"], check=False)
+
+
+def cmd_power_profile(mode: str) -> None:
+    import glob
+    mode = mode.strip().lower()
+    mapping = {
+        "powersave": ("powersave", "power", "low-power"),
+        "balanced": ("schedutil", "balance_performance", "balanced"),
+        "performance": ("performance", "performance", "performance"),
+    }
+    if mode not in mapping:
+        raise SystemExit(f"Unknown power profile: {mode}")
+    gov, epp, plat = mapping[mode]
+    if os.path.exists("/sys/firmware/acpi/platform_profile"):
+        try:
+            avail = open("/sys/firmware/acpi/platform_profile_choices", encoding="utf-8").read().split()
+            if plat in avail:
+                open("/sys/firmware/acpi/platform_profile", "w", encoding="utf-8").write(plat + "\n")
+        except OSError:
+            pass
+    for gp in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
+        try:
+            avail_p = gp.replace("scaling_governor", "scaling_available_governors")
+            chosen = gov
+            if os.path.exists(avail_p):
+                avails = open(avail_p, encoding="utf-8").read().split()
+                if gov not in avails:
+                    chosen = "powersave" if (mode != "performance" and "powersave" in avails) else (avails[0] if avails else gov)
+            open(gp, "w", encoding="utf-8").write(chosen + "\n")
+        except OSError:
+            pass
+    for ep in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference"):
+        try:
+            open(ep, "w", encoding="utf-8").write(epp + "\n")
+        except OSError:
+            pass
+    with open("/etc/myos_power_profile", "w", encoding="utf-8") as f:
+        f.write(mode + "\n")
+
+
+CORE_PROTECTED_PKGS = {
+    "apt", "base-files", "base-passwd", "bash", "bluez", "brightnessctl", "busybox-static",
+    "ca-certificates", "coreutils", "dash", "dbus", "dbus-user-session", "dbus-x11",
+    "dconf-cli", "dconf-gsettings-backend", "desktop-file-utils", "dosfstools", "dpkg",
+    "dunst", "e2fsprogs", "efibootmgr", "feh", "fonts-dejavu-core", "fonts-inter",
+    "fonts-jetbrains-mono", "fonts-noto-color-emoji", "gir1.2-gtk-3.0", "grub-common",
+    "grub-efi-amd64-bin", "grub-pc-bin", "grub2-common", "gsettings-desktop-schemas",
+    "gvfs", "gvfs-backends", "gvfs-fuse", "i3lock", "init", "initramfs-tools",
+    "iproute2", "iputils-ping", "kmod", "libglib2.0-bin", "libinput-tools", "libnotify-bin",
+    "libpam-systemd", "locales", "login", "lxpolkit", "maim", "mount", "network-manager",
+    "network-manager-applet", "ntfs-3g", "openbox", "os-prober", "papirus-icon-theme",
+    "parted", "passwd", "pcmanfm", "picom", "pipewire-audio", "pipewire-pulse", "pkexec",
+    "polkitd", "procps", "pulseaudio-utils", "python3", "python3-gi", "python3-gi-cairo",
+    "rfkill", "rofi", "shared-mime-info", "slop", "squashfs-tools", "sudo", "systemd",
+    "systemd-sysv", "systemd-timesyncd", "tint2", "udev", "udisks2", "util-linux",
+    "wpasupplicant", "xcape", "xclip", "xdg-desktop-portal", "xdg-desktop-portal-gtk",
+    "xdg-utils", "xdotool", "xfce4-terminal", "xinit", "xinput", "xserver-xorg-core",
+    "xserver-xorg-input-libinput", "xsettingsd", "xss-lock", "x11-utils", "x11-xserver-utils",
+}
+
+
+def cmd_uninstall_pkg(pkg: str) -> None:
+    pkg = pkg.strip()
+    if not pkg or not re.match(r"^[a-z0-9][a-z0-9+.=-]{0,120}$", pkg):
+        raise SystemExit(f"Invalid package name: {pkg}")
+    if pkg in CORE_PROTECTED_PKGS or pkg.startswith(("linux-image", "firmware-", "lib", "xserver-xorg")):
+        raise SystemExit(f"Refusing to remove core system package: {pkg}")
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    res = subprocess.run(["apt-get", "remove", "-y", "--", pkg], env=env, check=False)
+    if res.returncode != 0:
+        raise SystemExit(res.returncode)
+    subprocess.run(["apt-get", "autoremove", "-y"], env=env, check=False)
+    subprocess.run(["update-desktop-database", "/usr/share/applications"], check=False)
+
+
+def cmd_power_keys(lid_action: str, pwr_action: str) -> None:
+    valid = {"suspend", "poweroff", "lock", "ignore", "hibernate"}
+    lid_action = lid_action.strip().lower()
+    pwr_action = pwr_action.strip().lower()
+    if lid_action not in valid or pwr_action not in valid:
+        raise SystemExit("Invalid lid/power action")
+    conf = "/etc/systemd/logind.conf.d/myos.conf"
+    os.makedirs(os.path.dirname(conf), exist_ok=True)
+    with open(conf, "w", encoding="utf-8", newline="\n") as f:
+        f.write(
+            "[Login]\n"
+            f"HandleLidSwitch={lid_action}\n"
+            f"HandleLidSwitchExternalPower={lid_action}\n"
+            f"HandlePowerKey={pwr_action}\n"
+            "IdleAction=ignore\n"
+        )
+    subprocess.run(["systemctl", "reload", "systemd-logind"], check=False)
+
+
+def cmd_multiuser(state: str) -> None:
+    on = state.strip().lower() in ("on", "1", "true", "yes")
+    with open("/etc/myos_multiuser", "w", encoding="utf-8", newline="\n") as f:
+        f.write("on\n" if on else "off\n")
+    os.chmod("/etc/myos_multiuser", 0o644)
+
+
+def _rewrite_home_refs(home_dir: str, old_name: str, new_name: str) -> None:
+    old_pref = f"/home/{old_name}"
+    new_pref = f"/home/{new_name}"
+    for rel in (".config", ".local/share/applications", ".gtkrc-2.0", ".xsettingsd"):
+        tgt = os.path.join(home_dir, rel)
+        if os.path.isfile(tgt):
+            files = [tgt]
+        elif os.path.isdir(tgt):
+            files = [os.path.join(dp, fn) for dp, _dns, fns in os.walk(tgt) for fn in fns]
+        else:
+            continue
+        for fp in files:
+            try:
+                raw = open(fp, "r", encoding="utf-8", errors="ignore").read()
+                if old_pref in raw:
+                    open(fp, "w", encoding="utf-8", newline="\n").write(raw.replace(old_pref, new_pref))
+            except OSError:
+                pass
+
+
+def _do_rename_sync(old_name: str, new_name: str) -> None:
+    subprocess.run(["usermod", "-l", new_name, "-d", f"/home/{new_name}", "-m", old_name], check=True)
+    if subprocess.run(["getent", "group", old_name], stdout=subprocess.DEVNULL).returncode == 0:
+        subprocess.run(["groupmod", "-n", new_name, old_name], check=False)
+    home_new = f"/home/{new_name}"
+    if os.path.isdir(home_new):
+        _rewrite_home_refs(home_new, old_name, new_name)
+        subprocess.run(["chown", "-R", f"{new_name}:{new_name}", home_new], check=False)
+        os.chmod(home_new, 0o700)
+    al = "/etc/systemd/system/getty@tty1.service.d/autologin.conf"
+    if os.path.exists(al) and f"--autologin {old_name}" in open(al, encoding="utf-8").read():
+        cmd_autologin(new_name)
+    pm = "/etc/myos_primary_user"
+    if os.path.exists(pm) and open(pm, encoding="utf-8").read().strip() == old_name:
+        open(pm, "w", encoding="utf-8").write(new_name + "\n")
+
+
+def cmd_rename_user(old_name: str, new_name: str, live: bool = False) -> None:
+    old_name = valid_username(old_name.strip())
+    new_name = valid_username(new_name.strip())
+    caller = caller_username()
+    owner = primary_user()
+    if caller not in ("root", owner) and caller != old_name:
+        raise SystemExit(f"Only primary owner ({owner}) may rename other user accounts")
+    if old_name == new_name:
+        return
+    if subprocess.run(["id", old_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+        raise SystemExit(f"User does not exist: {old_name}")
+    if subprocess.run(["id", new_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+        raise SystemExit(f"Target username already exists: {new_name}")
+    if os.path.exists("/etc/group"):
+        for line in open("/etc/group", "r", encoding="utf-8", errors="ignore"):
+            if line.split(":", 1)[0].strip() == new_name:
+                raise SystemExit(f"Username conflicts with system group: {new_name}")
+
+    has_procs = subprocess.run(["pgrep", "-u", old_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    if not has_procs:
+        _do_rename_sync(old_name, new_name)
+        return
+    if not live:
+        raise SystemExit(f"User '{old_name}' is currently logged in; pass --live to switch session")
+
+    subprocess.run(["systemctl", "reset-failed", "myos-rename-user.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    unit = f"myos-rename-{os.getpid()}-{int(time.time())}"
+    cmd_args = ["systemd-run", "--collect", "--no-block", f"--unit={unit}", "--quiet", "/usr/local/bin/myos-admin", "_rename-live-exec", old_name, new_name]
+    res = subprocess.run(cmd_args, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise SystemExit(res.stderr.strip() or "Failed to schedule live rename")
+
+
+def _cmd_rename_live_exec(old_name: str, new_name: str) -> None:
+    time.sleep(0.4)
+    uid = None
+    try:
+        uid = pwd.getpwnam(old_name).pw_uid
+    except KeyError:
+        pass
+    try:
+        # Stop getty@tty1 FIRST so systemd cannot auto-respawn the old username mid-rename
+        subprocess.run(["systemctl", "stop", "getty@tty1.service"], check=False)
+        subprocess.run(["loginctl", "terminate-user", old_name], check=False)
+        if uid is not None:
+            subprocess.run(["systemctl", "stop", f"user@{uid}.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        for _ in range(25):
+            if subprocess.run(["pgrep", "-u", old_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+                break
+            time.sleep(0.3)
+        subprocess.run(["pkill", "-9", "-u", old_name], check=False)
+        time.sleep(0.4)
+        if uid is not None:
+            subprocess.run(["umount", "-l", f"/run/user/{uid}/gvfs"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        _do_rename_sync(old_name, new_name)
+    except Exception as exc:
+        try:
+            with open("/var/log/myos-rename.log", "a", encoding="utf-8") as lf:
+                lf.write(f"rename {old_name}->{new_name} failed: {exc}\n")
+        except OSError:
+            pass
+    finally:
+        subprocess.run(["systemctl", "daemon-reload"], check=False)
+        subprocess.run(["systemctl", "restart", "getty@tty1.service"], check=False)
+
+
+def cmd_install_custom_app(exe_path: str, app_name: str, desk_id: str, in_term: str) -> None:
+    import shlex
+    if not os.path.isfile(exe_path):
+        raise SystemExit(f"Executable missing: {exe_path}")
+    if not re.match(r"^myos-custom-[a-z0-9-]+\.desktop$", desk_id):
+        raise SystemExit("Invalid custom desktop id")
+    app_dir = "/usr/local/share/myos-apps"
+    os.makedirs(app_dir, exist_ok=True)
+    os.chmod(app_dir, 0o755)
+    slug = desk_id.removesuffix(".desktop")
+    dst_bin = os.path.join(app_dir, f"{slug}-{os.path.basename(exe_path)}")
+    shutil.copy2(exe_path, dst_bin)
+    os.chmod(dst_bin, 0o755)
+    os.makedirs("/usr/share/applications", exist_ok=True)
+    dst_desk = os.path.join("/usr/share/applications", desk_id)
+    with open(dst_desk, "w", encoding="utf-8", newline="\n") as f:
+        f.write(
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            f"Name={app_name}\n"
+            f"Comment=Shared executable ({os.path.basename(exe_path)})\n"
+            f"Exec={shlex.quote(dst_bin)}\n"
+            "Icon=application-x-executable\n"
+            f"Terminal={'true' if in_term == '1' else 'false'}\n"
+            "Categories=Utility;Application;\n"
+            f"X-MyOS-SharedBin={dst_bin}\n"
+            "StartupNotify=false\n"
+        )
+    os.chmod(dst_desk, 0o644)
+    subprocess.run(["update-desktop-database", "/usr/share/applications"], check=False)
+
+
+def cmd_remove_custom_app(desk_id: str) -> None:
+    if not re.match(r"^myos-custom-[a-z0-9-]+\.desktop$", desk_id):
+        raise SystemExit("Invalid custom desktop id")
+    dst_desk = os.path.join("/usr/share/applications", desk_id)
+    bin_p = ""
+    if os.path.isfile(dst_desk):
+        for line in open(dst_desk, encoding="utf-8", errors="ignore"):
+            if line.startswith("X-MyOS-SharedBin="):
+                bin_p = line.split("=", 1)[1].strip()
+        os.remove(dst_desk)
+    if bin_p.startswith("/usr/local/share/myos-apps/") and os.path.isfile(bin_p):
+        os.remove(bin_p)
+    subprocess.run(["update-desktop-database", "/usr/share/applications"], check=False)
+
+
+if __name__ == "__main__":
+    require_root()
+    action = sys.argv[1] if len(sys.argv) > 1 else ""
+    if action == "hostname" and len(sys.argv) >= 3:
+        cmd_hostname(sys.argv[2])
+    elif action == "timezone" and len(sys.argv) >= 3:
+        cmd_timezone(sys.argv[2])
+    elif action == "ntp" and len(sys.argv) >= 3:
+        cmd_ntp(sys.argv[2])
+    elif action == "passwd":
+        uname = sys.argv[2] if len(sys.argv) >= 3 else ""
+        pw = sys.stdin.readline().rstrip("\r\n")
+        cmd_passwd(uname, pw)
+    elif action == "adduser" and len(sys.argv) >= 4:
+        require_primary_owner()
+        uname, admin = sys.argv[2], sys.argv[3]
+        style = sys.argv[4] if len(sys.argv) >= 5 else "bauhaus-paper"
+        dock = sys.argv[5] if len(sys.argv) >= 6 else "bottom"
+        pw = sys.stdin.readline().rstrip("\r\n")
+        cmd_adduser(uname, pw, admin, style, dock)
+    elif action == "deluser" and len(sys.argv) >= 3:
+        cmd_deluser(sys.argv[2])
+    elif action == "set-role" and len(sys.argv) >= 4:
+        cmd_setrole(sys.argv[2], sys.argv[3])
+    elif action == "set-autologin" and len(sys.argv) >= 3:
+        require_primary_owner()
+        cmd_autologin(sys.argv[2])
+    elif action == "multiuser" and len(sys.argv) >= 3:
+        require_primary_owner()
+        cmd_multiuser(sys.argv[2])
+    elif action == "rename-user" and len(sys.argv) >= 4:
+        cmd_rename_user(sys.argv[2], sys.argv[3], "--live" in sys.argv[4:])
+    elif action == "_rename-live-exec" and len(sys.argv) >= 4:
+        _cmd_rename_live_exec(sys.argv[2], sys.argv[3])
+    elif action == "install-custom-app" and len(sys.argv) >= 6:
+        cmd_install_custom_app(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
+    elif action == "remove-custom-app" and len(sys.argv) >= 3:
+        cmd_remove_custom_app(sys.argv[2])
+    elif action == "install-deb" and len(sys.argv) >= 3:
+        cmd_install_deb(sys.argv[2])
+    elif action == "uninstall-pkg" and len(sys.argv) >= 3:
+        cmd_uninstall_pkg(sys.argv[2])
+    elif action == "power-profile" and len(sys.argv) >= 3:
+        cmd_power_profile(sys.argv[2])
+    elif action == "power-keys" and len(sys.argv) >= 4:
+        cmd_power_keys(sys.argv[2], sys.argv[3])
+    elif action == "set-datetime" and len(sys.argv) >= 4:
+        cmd_datetime(sys.argv[2], sys.argv[3])
+    elif action == "camera" and len(sys.argv) >= 3:
+        cmd_camera(sys.argv[2])
+    else:
+        raise SystemExit("Usage: myos-admin [hostname|timezone|ntp|set-datetime|camera|passwd|adduser|deluser|set-role|set-autologin|multiuser|rename-user|install-custom-app|remove-custom-app|install-deb|uninstall-pkg|power-profile|power-keys]")

@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""My-OS Live USB welcome chooser: Try Live Session or Install to Storage."""
+import json
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, "/usr/local/lib")
+try:
+    from myos_scale import apply_window_scale, scale_css
+except Exception:
+    scale_css = lambda s, _=None: s
+    apply_window_scale = lambda w, ww, hh, _=None: w.set_default_size(ww, hh)
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gtk
+
+HOME = os.path.expanduser("~")
+CFG_DIR = os.path.join(HOME, ".config", "myos")
+STYLES_JSON = "/usr/share/myos/styles.json"
+
+
+def load_style() -> dict:
+    with open(STYLES_JSON, "r", encoding="utf-8") as f:
+        styles = json.load(f)
+    p = os.path.join(CFG_DIR, "style")
+    name = open(p, encoding="utf-8").read().strip() if os.path.exists(p) else "bauhaus-paper"
+    return styles.get(name, styles["bauhaus-paper"])
+
+
+class WelcomeWindow(Gtk.Window):
+    def __init__(self, no_browser: bool = False):
+        super().__init__(title="MY-OS // SETUP")
+        self.no_browser = no_browser
+        self.st = load_style()
+        apply_window_scale(self, 560, 290)
+        self.set_resizable(False)
+        self.set_position(Gtk.WindowPosition.CENTER_ALWAYS)
+        self.set_keep_above(True)
+        self.set_decorated(False)
+        self.connect("destroy", Gtk.main_quit)
+        self.connect("key-press-event", self.on_key)
+
+        self.apply_css()
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        outer.get_style_context().add_class("frame")
+        self.add(outer)
+
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        top.get_style_context().add_class("topbar")
+        title = Gtk.Label(label="MY-OS 1.0  //  LIVE USB")
+        title.get_style_context().add_class("brand")
+        badge = Gtk.Label(label="SETUP GATE")
+        badge.get_style_context().add_class("badge")
+        top.pack_start(title, False, False, 0)
+        top.pack_end(badge, False, False, 0)
+        outer.pack_start(top, False, False, 0)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        body.get_style_context().add_class("body")
+        outer.pack_start(body, True, True, 0)
+
+        h = Gtk.Label(label="TRY OR INSTALL MY-OS", xalign=0)
+        h.get_style_context().add_class("heading")
+        sub = Gtk.Label(
+            label="RUNNING LIVE FROM REMOVABLE MEDIA // INSTALL TO INTERNAL OR EXTERNAL DISK FOR PERSISTENT BOOT",
+            xalign=0,
+        )
+        sub.set_line_wrap(True)
+        sub.get_style_context().add_class("sub")
+        body.pack_start(h, False, False, 0)
+        body.pack_start(sub, False, False, 0)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        btn_try = Gtk.Button(label="TRY LIVE SESSION")
+        btn_try.get_style_context().add_class("btn-sec")
+        btn_try.set_hexpand(True)
+        btn_try.connect("clicked", self.on_try)
+
+        btn_inst = Gtk.Button(label="INSTALL TO STORAGE")
+        btn_inst.get_style_context().add_class("btn-pri")
+        btn_inst.set_hexpand(True)
+        btn_inst.connect("clicked", self.on_install)
+
+        row.pack_start(btn_try, True, True, 0)
+        row.pack_start(btn_inst, True, True, 0)
+        body.pack_start(row, False, False, 6)
+
+        foot = Gtk.Label(label="SHORTCUTS: [ENTER] TRY LIVE   [I] INSTALL TO STORAGE   [ESC] DISMISS", xalign=0)
+        foot.get_style_context().add_class("foot")
+        body.pack_end(foot, False, False, 0)
+
+        self.show_all()
+
+    def apply_css(self) -> None:
+        st = self.st
+        css = f"""
+        window {{ background: {st['surface']}; color: {st['ink']}; font-family: 'Inter', sans-serif; }}
+        .frame {{ border: 3px solid {st['ink']}; background: {st['surface']}; }}
+        .topbar {{ background: {st['ink']}; color: {st['surface']}; padding: 10px 16px; border-bottom: 3px solid {st['ink']}; }}
+        .brand {{ font-family: 'JetBrains Mono', monospace; font-weight: 800; font-size: 13px; letter-spacing: 1.5px; color: {st['surface']}; }}
+        .badge {{ font-family: 'JetBrains Mono', monospace; font-weight: 800; font-size: 11px; background: {st['accent']}; color: #121212; padding: 3px 8px; border: 2px solid {st['surface']}; }}
+        .body {{ padding: 20px 22px; background: {st['surface']}; }}
+        .heading {{ font-family: 'JetBrains Mono', monospace; font-weight: 800; font-size: 18px; color: {st['ink']}; }}
+        .sub {{ font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {st['muted']}; }}
+        button {{ border-radius: 0px; border: 2px solid {st['ink']}; padding: 14px 16px; font-family: 'JetBrains Mono', monospace; font-weight: 800; font-size: 13px; }}
+        .btn-sec {{ background: {st['stone']}; color: {st['ink']}; }}
+        .btn-sec:hover {{ background: {st['accent']}; color: #121212; }}
+        .btn-pri {{ background: {st['primary']}; color: #FFFFFF; }}
+        .btn-pri:hover {{ background: {st['ink']}; color: {st['surface']}; }}
+        .foot {{ font-family: 'JetBrains Mono', monospace; font-size: 10px; color: {st['muted']}; padding-top: 6px; border-top: 1px solid {st['stone']}; }}
+        """
+        prov = Gtk.CssProvider()
+        prov.load_from_data(scale_css(css).encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+    def on_key(self, _w, event) -> bool:
+        if event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self.on_try()
+            return True
+        if event.keyval in (Gdk.KEY_i, Gdk.KEY_I):
+            self.on_install()
+            return True
+        if event.keyval == Gdk.KEY_Escape:
+            Gtk.main_quit()
+            return True
+        return False
+
+    def on_try(self, *_) -> None:
+        if not self.no_browser:
+            subprocess.Popen(["myos-browser"], start_new_session=True)
+        Gtk.main_quit()
+
+    def on_install(self, *_) -> None:
+        subprocess.Popen(["myos-install"], start_new_session=True)
+        Gtk.main_quit()
+
+
+if __name__ == "__main__":
+    no_browser = "--no-browser" in sys.argv
+    WelcomeWindow(no_browser=no_browser)
+    Gtk.main()

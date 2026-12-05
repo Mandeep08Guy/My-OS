@@ -1,0 +1,592 @@
+#!/usr/bin/env python3
+"""My-OS fast GTK3 Desktop Icons & Wallpaper Canvas (smooth drag-and-drop without compositor ghosts)."""
+import configparser
+import fcntl
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("Gio", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+
+HOME = os.path.expanduser("~")
+CFG_DIR = os.path.join(HOME, ".config", "myos")
+DESK_DIR = os.path.join(HOME, "Desktop")
+POS_FILE = os.path.join(CFG_DIR, "desktop_pos.json")
+STYLES_JSON = "/usr/share/myos/styles.json"
+DEFAULT_WP = "/usr/share/myos/wallpaper.png"
+LOCK_FILE = f"/tmp/myos-desktop-{os.getuid()}.lock"
+
+
+def hex_rgba(col: str, alpha: float) -> str:
+    s = col.strip().lstrip("#")
+    if len(s) == 6:
+        try:
+            r, g, b = int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+            return f"rgba({r}, {g}, {b}, {alpha:.2f})"
+        except ValueError:
+            pass
+    return col
+
+
+def load_style() -> dict:
+    with open(STYLES_JSON, "r", encoding="utf-8") as f:
+        styles = json.load(f)
+    sp = os.path.join(CFG_DIR, "style")
+    name = open(sp, "r", encoding="utf-8").read().strip() if os.path.exists(sp) else "bauhaus-paper"
+    return styles.get(name, styles["bauhaus-paper"])
+
+
+def font_size_px() -> int:
+    ap = os.path.join(CFG_DIR, "access.json")
+    scale = "100"
+    if os.path.exists(ap):
+        try:
+            scale = str(json.load(open(ap, "r", encoding="utf-8")).get("text_scale", "100"))
+        except Exception:
+            pass
+    return {"100": 11, "125": 13, "150": 15}.get(scale, 11)
+
+
+def parse_desktop_file(path: str) -> dict:
+    cp = configparser.ConfigParser(interpolation=None)
+    try:
+        cp.read(path, encoding="utf-8")
+    except Exception:
+        return {}
+    if not cp.has_section("Desktop Entry"):
+        return {}
+    sec = cp["Desktop Entry"]
+    return {
+        "name": sec.get("Name", os.path.basename(path)),
+        "icon": sec.get("Icon", "application-x-executable"),
+        "exec": sec.get("Exec", ""),
+        "terminal": sec.get("Terminal", "").strip().lower() in ("true", "1", "yes"),
+        "type": sec.get("Type", "Application"),
+        "url": sec.get("URL", ""),
+    }
+
+
+def load_positions() -> dict[str, list[int]]:
+    if os.path.exists(POS_FILE):
+        try:
+            data = json.load(open(POS_FILE, "r", encoding="utf-8"))
+            if isinstance(data, dict):
+                return {str(k): [int(v[0]), int(v[1])] for k, v in data.items() if isinstance(v, list) and len(v) == 2}
+        except Exception:
+            pass
+    return {}
+
+
+def save_positions(pos: dict[str, list[int]]) -> None:
+    os.makedirs(CFG_DIR, exist_ok=True)
+    tmp = POS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(pos, f, indent=2, sort_keys=True)
+    os.replace(tmp, POS_FILE)
+
+
+def load_cropped_wallpaper(path: str, target_w: int, target_h: int) -> GdkPixbuf.Pixbuf | None:
+    if not os.path.isfile(path):
+        path = DEFAULT_WP
+    if not os.path.isfile(path) or target_w <= 0 or target_h <= 0:
+        return None
+    try:
+        src = GdkPixbuf.Pixbuf.new_from_file(path)
+        sw, sh = src.get_width(), src.get_height()
+        if sw <= 0 or sh <= 0:
+            return None
+        scale = max(target_w / sw, target_h / sh)
+        nw = max(target_w, int(round(sw * scale)))
+        nh = max(target_h, int(round(sh * scale)))
+        scaled = src.scale_simple(nw, nh, GdkPixbuf.InterpType.BILINEAR)
+        if scaled is None:
+            return None
+        ox = max(0, (nw - target_w) // 2)
+        oy = max(0, (nh - target_h) // 2)
+        return scaled.new_subpixbuf(ox, oy, min(target_w, nw - ox), min(target_h, nh - oy))
+    except Exception:
+        return None
+
+
+class MyOSDesktop(Gtk.Window):
+    def __init__(self) -> None:
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.set_wmclass("myos-desktop", "myos-desktop")
+        self.set_title("MY-OS // DESKTOP")
+        self.set_type_hint(Gdk.WindowTypeHint.DESKTOP)
+        self.set_decorated(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_keep_below(True)
+        self.set_accept_focus(False)
+        self.stick()
+
+        self.st = load_style()
+        self.positions = load_positions()
+        self.selected_id: str | None = None
+        self._widgets: dict[str, Gtk.EventBox] = {}
+        self._labels: dict[str, Gtk.Label] = {}
+        self._wp_pixbuf: GdkPixbuf.Pixbuf | None = None
+        self._reload_timer: int | None = None
+        self._drag = {"active": False, "moved": False, "id": "", "evbox": None, "sx": 0.0, "sy": 0.0, "ox": 0, "oy": 0, "nx": 0, "ny": 0}
+
+        self.set_app_paintable(True)
+        self.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+        )
+        self.connect("draw", self.on_draw_wallpaper)
+        self.connect("motion-notify-event", self.on_drag_motion)
+        self.connect("button-release-event", self.on_drag_release)
+
+        self.css_prov = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), self.css_prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        self.bg_ev = Gtk.EventBox()
+        self.bg_ev.set_visible_window(False)
+        self.bg_ev.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        self.bg_ev.connect("button-press-event", self.on_bg_press)
+
+        self.fixed = Gtk.Fixed()
+        self.bg_ev.add(self.fixed)
+        self.add(self.bg_ev)
+
+        self.mon_w, self.mon_h = self._primary_geo()
+        self.apply_css()
+        self.refresh_wallpaper()
+        self.populate_icons()
+        self._setup_monitors()
+
+        disp = Gdk.Display.get_default()
+        disp.get_default_screen().connect("size-changed", lambda *_: self.on_screen_changed())
+        disp.connect("monitor-added", lambda *_: self.on_screen_changed())
+        disp.connect("monitor-removed", lambda *_: self.on_screen_changed())
+
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, self._on_sigusr1)
+        self.connect("destroy", Gtk.main_quit)
+        self.show_all()
+
+    def _primary_geo(self) -> tuple[int, int]:
+        disp = Gdk.Display.get_default()
+        mon = disp.get_primary_monitor() or disp.get_monitor(0)
+        geo = mon.get_geometry()
+        self.move(geo.x, geo.y)
+        self.set_default_size(geo.width, geo.height)
+        self.resize(geo.width, geo.height)
+        return max(640, geo.width), max(480, geo.height)
+
+    def _on_sigusr1(self, *_) -> bool:
+        self.st = load_style()
+        self.apply_css()
+        self.refresh_wallpaper()
+        self.populate_icons()
+        return True
+
+    def on_screen_changed(self) -> None:
+        self.mon_w, self.mon_h = self._primary_geo()
+        self.refresh_wallpaper()
+        self.populate_icons()
+
+    def apply_css(self) -> None:
+        st = self.st
+        fs = font_size_px()
+        lbl_bg = hex_rgba(st["surface"], 0.85 if not st.get("is_dark") else 0.88)
+        css = f"""
+        .desk-item {{
+            background-color: transparent;
+            border: 2px solid transparent;
+            border-radius: 0px;
+            padding: 4px;
+        }}
+        .desk-item:hover {{
+            background-color: {lbl_bg};
+            border: 2px solid {st['ink']};
+        }}
+        .desk-selected {{
+            background-color: {st['accent']};
+            border: 2px solid {st['ink']};
+        }}
+        .desk-lbl {{
+            color: {st['ink']};
+            font-family: "Inter", "JetBrains Mono", sans-serif;
+            font-size: {fs}px;
+            font-weight: 700;
+            background-color: {lbl_bg};
+            padding: 1px 4px;
+            border: 1px solid {st['ink']};
+        }}
+        .desk-lbl-selected {{
+            background-color: {st['accent']};
+            color: #121212;
+            border: 2px solid {st['ink']};
+        }}
+        """
+        self.css_prov.load_from_data(css.encode("utf-8"))
+
+    def on_draw_wallpaper(self, _w, cr) -> bool:
+        if self._wp_pixbuf is not None:
+            Gdk.cairo_set_source_pixbuf(cr, self._wp_pixbuf, 0, 0)
+            cr.paint()
+        else:
+            c = Gdk.RGBA()
+            c.parse(self.st.get("bg", "#F6F2E8"))
+            Gdk.cairo_set_source_rgba(cr, c)
+            cr.paint()
+        return False
+
+    def refresh_wallpaper(self) -> None:
+        wp = os.path.join(CFG_DIR, "wallpaper.png")
+        pb = load_cropped_wallpaper(wp, self.mon_w, self.mon_h)
+        if pb is not None:
+            self._wp_pixbuf = pb
+        self.queue_draw()
+
+    def _setup_monitors(self) -> None:
+        os.makedirs(DESK_DIR, exist_ok=True)
+        trash_files = os.path.expanduser("~/.local/share/Trash/files")
+        os.makedirs(trash_files, exist_ok=True)
+        self._monitors = []
+        for path in (DESK_DIR, trash_files):
+            try:
+                m = Gio.File.new_for_path(path).monitor_directory(Gio.FileMonitorFlags.NONE, None)
+                m.connect("changed", self._schedule_reload)
+                self._monitors.append(m)
+            except Exception:
+                pass
+
+    def _schedule_reload(self, *_) -> None:
+        if self._reload_timer is not None:
+            GLib.source_remove(self._reload_timer)
+        def _do():
+            self._reload_timer = None
+            self.populate_icons()
+            return False
+        self._reload_timer = GLib.timeout_add(200, _do)
+
+    def _resolve_icon(self, icon_spec: str, path: str = "", is_dir: bool = False) -> GdkPixbuf.Pixbuf | None:
+        theme = Gtk.IconTheme.get_default()
+        sz = 42
+        if icon_spec and os.path.isabs(icon_spec) and os.path.isfile(icon_spec):
+            try:
+                return GdkPixbuf.Pixbuf.new_from_file_at_size(icon_spec, sz, sz)
+            except Exception:
+                pass
+        candidates = []
+        if icon_spec:
+            candidates.append(icon_spec)
+        if is_dir:
+            candidates.append("folder")
+        elif path:
+            try:
+                ctype, _ = Gio.content_type_guess(path, None)
+                gicon = Gio.content_type_get_icon(ctype)
+                if isinstance(gicon, Gio.ThemedIcon):
+                    candidates.extend(gicon.get_names())
+            except Exception:
+                pass
+        candidates.extend(["application-x-executable", "text-x-generic"])
+        for name in candidates:
+            try:
+                if theme.has_icon(name):
+                    return theme.load_icon(name, sz, Gtk.IconLookupFlags.FORCE_SIZE)
+            except Exception:
+                pass
+        return None
+
+    def _collect_items(self) -> list[dict]:
+        items: list[dict] = []
+        trash_files = os.path.expanduser("~/.local/share/Trash/files")
+        trash_nonempty = os.path.isdir(trash_files) and any(True for _ in os.scandir(trash_files))
+        items.append({
+            "id": "__TRASH__",
+            "name": "Trash",
+            "icon": "user-trash-full" if trash_nonempty else "user-trash",
+            "path": "",
+            "is_trash": True,
+        })
+        os.makedirs(DESK_DIR, exist_ok=True)
+        entries = sorted((e for e in os.scandir(DESK_DIR) if not e.name.startswith(".")), key=lambda e: e.name.lower())
+        for ent in entries:
+            full = ent.path
+            is_dir = ent.is_dir(follow_symlinks=True)
+            if not is_dir and ent.name.endswith(".desktop"):
+                meta = parse_desktop_file(full)
+                items.append({
+                    "id": ent.name,
+                    "name": meta.get("name") or ent.name[:-8],
+                    "icon": meta.get("icon", "application-x-executable"),
+                    "path": full,
+                    "desktop": meta,
+                    "is_dir": False,
+                    "is_trash": False,
+                })
+            else:
+                items.append({
+                    "id": ent.name,
+                    "name": ent.name,
+                    "icon": "folder" if is_dir else "",
+                    "path": full,
+                    "is_dir": is_dir,
+                    "is_trash": False,
+                })
+        return items
+
+    def _clamp_pos(self, x: int, y: int) -> tuple[int, int]:
+        max_x = max(16, self.mon_w - 94)
+        max_y = max(56, self.mon_h - 140)
+        return max(10, min(max_x, int(x))), max(42, min(max_y, int(y)))
+
+    def _next_free_slot(self, occupied: list[tuple[int, int]]) -> tuple[int, int]:
+        step_x, step_y = 98, 98
+        max_x = max(16, self.mon_w - 94)
+        max_y = max(56, self.mon_h - 140)
+        cx, cy = 16, 48
+        while cx <= max_x:
+            cy = 48
+            while cy <= max_y:
+                clash = any(abs(cx - ox) < 68 and abs(cy - oy) < 68 for ox, oy in occupied)
+                if not clash:
+                    return cx, cy
+                cy += step_y
+            cx += step_x
+        return self._clamp_pos(16, 48)
+
+    def populate_icons(self) -> None:
+        for ch in self.fixed.get_children():
+            self.fixed.remove(ch)
+        self._widgets.clear()
+        self._labels.clear()
+
+        items = self._collect_items()
+        occupied: list[tuple[int, int]] = []
+        valid_ids = {it["id"] for it in items}
+        changed = False
+        for k in list(self.positions.keys()):
+            if k not in valid_ids:
+                del self.positions[k]
+                changed = True
+            else:
+                px, py = self._clamp_pos(*self.positions[k])
+                self.positions[k] = [px, py]
+                occupied.append((px, py))
+
+        for it in items:
+            iid = it["id"]
+            if iid in self.positions:
+                px, py = self._clamp_pos(*self.positions[iid])
+            else:
+                px, py = self._next_free_slot(occupied)
+                self.positions[iid] = [px, py]
+                occupied.append((px, py))
+                changed = True
+
+            ev = Gtk.EventBox()
+            ev.set_visible_window(False)
+            ev.set_size_request(82, 82)
+            ev.get_style_context().add_class("desk-item")
+            if iid == self.selected_id:
+                ev.get_style_context().add_class("desk-selected")
+            ev.add_events(
+                Gdk.EventMask.BUTTON_PRESS_MASK
+                | Gdk.EventMask.BUTTON_RELEASE_MASK
+                | Gdk.EventMask.POINTER_MOTION_MASK
+            )
+
+            vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            vbox.set_halign(Gtk.Align.CENTER)
+            pb = self._resolve_icon(it.get("icon", ""), it.get("path", ""), it.get("is_dir", False))
+            img = Gtk.Image.new_from_pixbuf(pb) if pb else Gtk.Image.new_from_icon_name("text-x-generic", Gtk.IconSize.DIALOG)
+            lbl = Gtk.Label(label=it["name"])
+            lbl.set_max_width_chars(12)
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl.set_line_wrap(True)
+            lbl.set_lines(2)
+            lbl.set_justify(Gtk.Justification.CENTER)
+            lbl.get_style_context().add_class("desk-lbl")
+            if iid == self.selected_id:
+                lbl.get_style_context().add_class("desk-lbl-selected")
+            vbox.pack_start(img, False, False, 0)
+            vbox.pack_start(lbl, False, False, 0)
+            ev.add(vbox)
+
+            ev.connect("button-press-event", self.on_icon_press, it)
+
+            self.fixed.put(ev, px, py)
+            self._widgets[iid] = ev
+            self._labels[iid] = lbl
+
+        if changed:
+            save_positions(self.positions)
+        self.fixed.show_all()
+
+    def _set_selected(self, iid: str | None) -> None:
+        self.selected_id = iid
+        for k, w in self._widgets.items():
+            ctx = w.get_style_context()
+            if k == iid:
+                ctx.add_class("desk-selected")
+            else:
+                ctx.remove_class("desk-selected")
+        for k, lbl in self._labels.items():
+            lctx = lbl.get_style_context()
+            if k == iid:
+                lctx.add_class("desk-lbl-selected")
+            else:
+                lctx.remove_class("desk-lbl-selected")
+
+    def on_bg_press(self, _w, ev) -> bool:
+        self._set_selected(None)
+        if ev.button == 3:
+            menu = Gtk.Menu()
+            for lbl_txt, cmd in [
+                ("TERMINAL", ["myos-terminal"]),
+                ("FILES", ["pcmanfm"]),
+                ("APPS & SEARCH", ["myos-launcher"]),
+                ("TRASH & RESTORE", ["myos-trash"]),
+                ("STYLES & SETTINGS", ["myos-settings"]),
+                ("OPEN ~/Desktop", ["pcmanfm", DESK_DIR]),
+            ]:
+                mi = Gtk.MenuItem(label=lbl_txt)
+                mi.connect("activate", lambda _m, c=cmd: subprocess.Popen(c, start_new_session=True))
+                menu.append(mi)
+            menu.append(Gtk.SeparatorMenuItem())
+            rf = Gtk.MenuItem(label="REFRESH DESKTOP")
+            rf.connect("activate", lambda *_: self._on_sigusr1())
+            menu.append(rf)
+            menu.show_all()
+            menu.popup_at_pointer(ev)
+            return True
+        return False
+
+    def on_icon_press(self, evbox: Gtk.EventBox, ev, item: dict) -> bool:
+        iid = item["id"]
+        self._set_selected(iid)
+        if ev.button == 3:
+            menu = Gtk.Menu()
+            op = Gtk.MenuItem(label="OPEN")
+            op.connect("activate", lambda *_: self.launch_item(item))
+            menu.append(op)
+            if not item.get("is_trash") and item.get("path"):
+                tr = Gtk.MenuItem(label="MOVE TO TRASH")
+                tr.connect("activate", lambda *_: self.trash_item(item["path"]))
+                menu.append(tr)
+            menu.append(Gtk.SeparatorMenuItem())
+            rf = Gtk.MenuItem(label="REFRESH DESKTOP")
+            rf.connect("activate", lambda *_: self._on_sigusr1())
+            menu.append(rf)
+            menu.show_all()
+            menu.popup_at_pointer(ev)
+            return True
+        if ev.button == 1:
+            if ev.type == Gdk.EventType._2BUTTON_PRESS:
+                self._drag["active"] = False
+                self._drag["evbox"] = None
+                self.launch_item(item)
+                return True
+            px, py = self.positions.get(iid, [16, 48])
+            self._drag = {
+                "active": True,
+                "moved": False,
+                "id": iid,
+                "evbox": evbox,
+                "sx": ev.x_root,
+                "sy": ev.y_root,
+                "ox": int(px),
+                "oy": int(py),
+                "nx": int(px),
+                "ny": int(py),
+            }
+            return True
+        return False
+
+    def on_drag_motion(self, _w, ev) -> bool:
+        if not self._drag["active"] or self._drag["evbox"] is None:
+            return False
+        dx = ev.x_root - self._drag["sx"]
+        dy = ev.y_root - self._drag["sy"]
+        if not self._drag["moved"] and (abs(dx) > 5 or abs(dy) > 5):
+            self._drag["moved"] = True
+        if self._drag["moved"]:
+            nx, ny = self._clamp_pos(self._drag["ox"] + dx, self._drag["oy"] + dy)
+            self._drag["nx"] = nx
+            self._drag["ny"] = ny
+            self.fixed.move(self._drag["evbox"], nx, ny)
+            self.queue_draw()
+            return True
+        return False
+
+    def on_drag_release(self, _w, ev) -> bool:
+        if ev.button != 1 or not self._drag["active"]:
+            return False
+        evbox = self._drag["evbox"]
+        iid = self._drag["id"]
+        moved = self._drag["moved"]
+        nx, ny = self._drag["nx"], self._drag["ny"]
+        self._drag["active"] = False
+        self._drag["evbox"] = None
+        if moved and evbox is not None and iid:
+            self.positions[iid] = [nx, ny]
+            save_positions(self.positions)
+            self.fixed.move(evbox, nx, ny)
+            self.queue_draw()
+        return True
+
+    def trash_item(self, path: str) -> None:
+        subprocess.run(["gio", "trash", path], check=False)
+        self.populate_icons()
+
+    def launch_item(self, item: dict) -> None:
+        if item.get("is_trash"):
+            subprocess.Popen(["myos-trash"], start_new_session=True)
+            return
+        meta = item.get("desktop")
+        if meta:
+            if meta.get("type") == "Link" and meta.get("url"):
+                subprocess.Popen(["xdg-open", meta["url"]], start_new_session=True)
+                return
+            ex = meta.get("exec", "").strip()
+            if ex:
+                parts = [p for p in shlex.split(ex) if not (p.startswith("%") and len(p) == 2)]
+                if parts:
+                    if meta.get("terminal"):
+                        subprocess.Popen(["myos-terminal", "-x"] + parts, start_new_session=True)
+                    else:
+                        subprocess.Popen(parts, start_new_session=True)
+                    return
+        p = item.get("path", "")
+        if p:
+            if item.get("is_dir"):
+                subprocess.Popen(["pcmanfm", p], start_new_session=True)
+            else:
+                subprocess.Popen(["xdg-open", p], start_new_session=True)
+
+
+def main() -> None:
+    if "--reload" in sys.argv[1:]:
+        subprocess.run(["pkill", "-SIGUSR1", "-f", "/usr/local/bin/myos-desktop"], check=False)
+        return
+    lf = open(LOCK_FILE, "w", encoding="utf-8")
+    try:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        subprocess.run(["pkill", "-SIGUSR1", "-f", "/usr/local/bin/myos-desktop"], check=False)
+        return
+    lf.write(str(os.getpid()) + "\n")
+    lf.flush()
+    MyOSDesktop()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

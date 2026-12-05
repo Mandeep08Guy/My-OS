@@ -1,0 +1,102 @@
+#!/bin/sh
+# Fast telemetry snippets for tint2 Top Instrument Bar executors (minimal forks & timeouts)
+case "${1:-}" in
+    ws)
+        if command -v xprop >/dev/null 2>&1; then
+            CUR="$(xprop -root _NET_CURRENT_DESKTOP 2>/dev/null | awk -F'= ' '{print $2}' | tr -d ' ')"
+            CNT="$(xprop -root _NET_NUMBER_OF_DESKTOPS 2>/dev/null | awk -F'= ' '{print $2}' | tr -d ' ')"
+            CUR="${CUR:-0}"
+            CNT="${CNT:-2}"
+            printf "WS:%s/%s\n" "$((CUR + 1))" "$CNT"
+        else
+            printf "WS:1/2\n"
+        fi
+        ;;
+    net)
+        if ! command -v nmcli >/dev/null 2>&1; then
+            printf "NET:--\n"
+            exit 0
+        fi
+        STATUS_OUT="$(timeout 2 nmcli -t -f TYPE,STATE,CONNECTION dev status 2>/dev/null || true)"
+        ETH="$(printf "%s\n" "$STATUS_OUT" | awk -F: '$1=="ethernet" && $2=="connected" {print "ETH"; exit}')"
+        if [ -n "$ETH" ]; then
+            printf "ETH:UP\n"
+            exit 0
+        fi
+        WIFI="$(printf "%s\n" "$STATUS_OUT" | awk -F: '$1=="wifi" && $2=="connected" {print $3; exit}')"
+        if [ -n "$WIFI" ]; then
+            printf "WIFI:%.12s\n" "$WIFI"
+        elif [ "$(timeout 2 nmcli radio wifi 2>/dev/null || echo disabled)" = "enabled" ]; then
+            printf "WIFI:--\n"
+        else
+            printf "NET:OFF\n"
+        fi
+        ;;
+    bt)
+        if ls /sys/class/bluetooth/* >/dev/null 2>&1 && command -v bluetoothctl >/dev/null 2>&1; then
+            INFO="$(timeout 1 bluetoothctl show 2>/dev/null || true)"
+            if [ -z "$INFO" ]; then
+                printf "BT:--\n"
+            elif printf "%s" "$INFO" | grep -q "Powered: yes"; then
+                printf "BT:ON\n"
+            else
+                printf "BT:OFF\n"
+            fi
+        else
+            printf "BT:--\n"
+        fi
+        ;;
+    vol)
+        if command -v wpctl >/dev/null 2>&1; then
+            OUT="$(timeout 1 wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null || true)"
+            if [ -z "$OUT" ]; then
+                printf "VOL:--\n"
+            elif printf "%s" "$OUT" | grep -q "MUTED"; then
+                printf "VOL:MUTE\n"
+            else
+                PCT="$(printf "%s" "$OUT" | awk '{printf "%d", $2 * 100 + 0.5}')"
+                printf "VOL:%s%%\n" "${PCT:-0}"
+            fi
+        else
+            printf "VOL:--\n"
+        fi
+        ;;
+    bri)
+        for bl in /sys/class/backlight/*; do
+            if [ -r "$bl/brightness" ] && [ -r "$bl/max_brightness" ]; then
+                CUR_B="$(cat "$bl/brightness" 2>/dev/null || echo 0)"
+                MAX_B="$(cat "$bl/max_brightness" 2>/dev/null || echo 1)"
+                [ "${MAX_B:-0}" -gt 0 ] || continue
+                printf "BRI:%s%%\n" "$(( (CUR_B * 100 + MAX_B / 2) / MAX_B ))"
+                exit 0
+            fi
+        done
+        printf "BRI:--\n"
+        ;;
+    bat)
+        for b in /sys/class/power_supply/BAT*; do
+            [ -r "$b/capacity" ] || continue
+            CAP="$(cat "$b/capacity" 2>/dev/null | tr -dc '0-9')"
+            STAT="$(cat "$b/status" 2>/dev/null || echo Unknown)"
+            [ -n "$CAP" ] || continue
+            case "$STAT" in
+                Charging) printf "CHG:%s%%\n" "$CAP" ;;
+                Full) printf "BAT:100%%\n" ;;
+                *) printf "BAT:%s%%\n" "$CAP" ;;
+            esac
+            exit 0
+        done
+        ;;
+    notif)
+        if command -v dunstctl >/dev/null 2>&1; then
+            if [ "$(timeout 1 dunstctl is-paused 2>/dev/null || echo false)" = "true" ]; then
+                printf "DND\n"
+            else
+                CNT="$(timeout 1 dunstctl count history 2>/dev/null | tr -dc '0-9')"
+                printf "NOTIF:%s\n" "${CNT:-0}"
+            fi
+        else
+            printf "NOTIF:--\n"
+        fi
+        ;;
+esac

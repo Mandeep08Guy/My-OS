@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Event-driven X11 clipboard history & EWMH adaptive taskbar watcher (zero idle polling)."""
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
+
+HOME = os.path.expanduser("~")
+CFG_DIR = os.path.join(HOME, ".config", "myos")
+CLIP_ENABLED_FLAG = os.path.join(CFG_DIR, "clip_enabled")
+CLIP_FILE = f"/tmp/myos-clip-{os.getuid()}.json"
+_LAST_SEEN: str | None = None
+_SYNC_TIMER: int | None = None
+_CUR_DESKTOP: int | None = None
+_CLIENT_XIDS: list[str] = []
+
+
+def _count_visible_taskbar_windows(xids: list[str], cur_desk: int | None) -> int:
+    if len(xids) < 7:
+        return len(xids)
+    cnt = 0
+    for xid in xids:
+        try:
+            res = subprocess.run(
+                ["xprop", "-id", xid, "_NET_WM_DESKTOP", "_NET_WM_WINDOW_TYPE", "_NET_WM_STATE"],
+                capture_output=True, text=True, timeout=1.5, check=False,
+            )
+            if res.returncode != 0:
+                continue
+            txt = res.stdout
+            if "_NET_WM_STATE_SKIP_TASKBAR" in txt:
+                continue
+            if any(t in txt for t in (
+                "_NET_WM_WINDOW_TYPE_DESKTOP",
+                "_NET_WM_WINDOW_TYPE_DOCK",
+                "_NET_WM_WINDOW_TYPE_SPLASH",
+            )):
+                continue
+            if cur_desk is not None:
+                m = re.search(r"_NET_WM_DESKTOP\(CARDINAL\)\s*=\s*(-?\d+|0x[0-9a-fA-F]+)", txt)
+                if m:
+                    val = m.group(1)
+                    wdesk = int(val, 16) if val.startswith("0x") else int(val)
+                    if wdesk not in (cur_desk, -1, 0xFFFFFFFF):
+                        continue
+            cnt += 1
+        except Exception:
+            cnt += 1
+    return cnt
+
+
+def check_adaptive_taskbar() -> bool:
+    global _SYNC_TIMER
+    _SYNC_TIMER = None
+    mode_p = os.path.join(CFG_DIR, "taskbar_mode")
+    mode = "auto"
+    if os.path.exists(mode_p):
+        try:
+            mode = open(mode_p, encoding="utf-8").read().strip().lower() or "auto"
+        except OSError:
+            pass
+    if mode != "auto":
+        return False
+
+    cnt = _count_visible_taskbar_windows(list(_CLIENT_XIDS), _CUR_DESKTOP)
+    want_compact = cnt >= 7
+    compact_p = os.path.join(CFG_DIR, "taskbar_compact")
+    disk_compact = False
+    if os.path.exists(compact_p):
+        try:
+            disk_compact = open(compact_p, encoding="utf-8").read().strip() == "1"
+        except OSError:
+            pass
+    topbar_p = os.path.join(HOME, ".config", "tint2", "topbar.conf")
+    cur_task_text = "1"
+    if os.path.exists(topbar_p):
+        try:
+            for line in open(topbar_p, encoding="utf-8", errors="ignore"):
+                if line.startswith("task_text ="):
+                    cur_task_text = line.split("=", 1)[1].strip()
+                    break
+        except OSError:
+            pass
+    want_task_text = "0" if want_compact else "1"
+    if want_compact != disk_compact or cur_task_text != want_task_text:
+        subprocess.Popen(
+            ["myos-style", "taskbar-compact", "1" if want_compact else "0"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    return False
+
+
+def schedule_taskbar_check() -> None:
+    global _SYNC_TIMER
+    if _SYNC_TIMER is not None:
+        return
+    _SYNC_TIMER = GLib.timeout_add(160, check_adaptive_taskbar)
+
+
+def watch_ewmh_events() -> None:
+    global _CUR_DESKTOP, _CLIENT_XIDS
+    if not shutil.which("xprop"):
+        return
+    cmd = ["xprop", "-root", "-spy", "_NET_CLIENT_LIST", "_NET_CURRENT_DESKTOP"]
+    if shutil.which("stdbuf"):
+        cmd = ["stdbuf", "-oL"] + cmd
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
+    )
+    assert proc.stdout is not None
+    for line in iter(proc.stdout.readline, ""):
+        line = line.strip()
+        if line.startswith("_NET_CLIENT_LIST"):
+            _CLIENT_XIDS = re.findall(r"0x[0-9a-fA-F]+", line)
+            GLib.idle_add(schedule_taskbar_check)
+        elif line.startswith("_NET_CURRENT_DESKTOP"):
+            m = re.search(r"=\s*(\d+)", line)
+            if m:
+                _CUR_DESKTOP = int(m.group(1))
+                GLib.idle_add(schedule_taskbar_check)
+
+
+def is_clip_enabled() -> bool:
+    if os.path.exists(CLIP_ENABLED_FLAG):
+        try:
+            return open(CLIP_ENABLED_FLAG, encoding="utf-8").read().strip().lower() != "off"
+        except Exception:
+            pass
+    return True
+
+
+def load_clips() -> list[str]:
+    if os.path.exists(CLIP_FILE):
+        try:
+            return json.load(open(CLIP_FILE, encoding="utf-8"))
+        except Exception:
+            pass
+    return []
+
+
+def record_text(txt: str | None) -> None:
+    global _LAST_SEEN
+    if not is_clip_enabled() or not txt:
+        return
+    txt = txt.strip()
+    if not txt or len(txt) > 4000 or txt == _LAST_SEEN:
+        return
+    _LAST_SEEN = txt
+    clips = [c for c in load_clips() if c != txt]
+    clips.insert(0, txt)
+    tmp_file = f"{CLIP_FILE}.tmp"
+    with open(tmp_file, "w", encoding="utf-8") as f:
+        json.dump(clips[:20], f)
+    os.replace(tmp_file, CLIP_FILE)
+
+
+def fetch_async(cb: Gtk.Clipboard) -> None:
+    if is_clip_enabled():
+        cb.request_text(lambda _c, txt, *_: record_text(txt))
+
+
+if __name__ == "__main__":
+    inv = Gtk.Invisible()
+    inv.realize()
+    cb = inv.get_clipboard(Gdk.SELECTION_CLIPBOARD)
+    cb.connect("owner-change", lambda c, _ev: fetch_async(c))
+    fetch_async(cb)
+    threading.Thread(target=watch_ewmh_events, daemon=True).start()
+    Gtk.main()

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Capture
+Comment=Screenshot and Screen Recorder
+Exec=myos-capture
+Icon=camera-photo
+Terminal=false
+Categories=Utility;Graphics;
+StartupNotify=false

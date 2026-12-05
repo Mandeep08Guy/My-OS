@@ -1,0 +1,2449 @@
+#!/usr/bin/env python3
+"""My-OS Control & Style Studio — Styles, Display/Mouse, Apps/Defaults, Users/Time, Privacy/Access."""
+import datetime
+import getpass
+import glob
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import warnings
+
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
+
+HOME = os.path.expanduser("~")
+CFG_DIR = os.path.join(HOME, ".config", "myos")
+STYLES_JSON = "/usr/share/myos/styles.json"
+
+sys.path.insert(0, "/usr/local/lib")
+try:
+    from myos_scale import apply_window_scale, s_px, scale_css
+except Exception:
+    s_px = lambda v, _=None: int(v)
+    scale_css = lambda s, _=None: s
+    apply_window_scale = lambda w, ww, hh, _=None: w.set_default_size(ww, hh)
+
+
+def load_mod(name: str, path: str):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def load_styles() -> dict:
+    with open(STYLES_JSON, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def active_style_name(styles: dict) -> str:
+    p = os.path.join(CFG_DIR, "style")
+    if os.path.exists(p):
+        val = open(p, "r", encoding="utf-8").read().strip()
+        if val in styles:
+            return val
+    return "bauhaus-paper"
+
+
+def active_dock_mode() -> str:
+    p = os.path.join(CFG_DIR, "dock")
+    if os.path.exists(p):
+        val = open(p, "r", encoding="utf-8").read().strip()
+        if val in ("bottom", "autohide", "none"):
+            return val
+    return "bottom"
+
+
+def active_taskbar_mode() -> str:
+    p = os.path.join(CFG_DIR, "taskbar_mode")
+    if os.path.exists(p):
+        val = open(p, "r", encoding="utf-8").read().strip().lower()
+        if val in ("auto", "full", "icons"):
+            return val
+    return "auto"
+
+
+def run_cmd(args: list[str]) -> tuple[int, str]:
+    try:
+        res = subprocess.run(args, capture_output=True, text=True, timeout=8)
+        return res.returncode, (res.stdout + res.stderr).strip()
+    except Exception as exc:
+        return 1, str(exc)
+
+
+class PopoverPicker(Gtk.Button):
+    """Scrollable Neo-Brutalist Gtk.Popover selector replacing buggy X11 ComboBox popups."""
+
+    def __init__(self, searchable: bool = False, width: int = 240, height: int = 200, on_change=None) -> None:
+        super().__init__(label="--  [v]")
+        self.get_child().set_xalign(0.0)
+        self.items: list[tuple[str, str]] = []
+        self._active_id = ""
+        self._active_text = ""
+        self._on_change = on_change
+        self.popover = Gtk.Popover.new(self)
+        self.popover.set_position(Gtk.PositionType.BOTTOM)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        outer.set_border_width(8)
+        if searchable:
+            self.search_ent = Gtk.Entry()
+            self.search_ent.set_placeholder_text("FILTER...")
+            self.search_ent.connect("changed", lambda *_: self._render())
+            outer.pack_start(self.search_ent, False, False, 0)
+        else:
+            self.search_ent = None
+
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc.set_size_request(width, height)
+        self.list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        sc.add(self.list_box)
+        outer.pack_start(sc, True, True, 0)
+        outer.show_all()
+        self.popover.add(outer)
+        self.connect("clicked", self._on_open)
+
+    def _on_open(self, *_) -> None:
+        self._render()
+        self.popover.popup()
+        if self.search_ent:
+            self.search_ent.grab_focus()
+
+    def remove_all(self) -> None:
+        self.items.clear()
+        self._active_id = ""
+        self._active_text = ""
+        self.set_label("--  [v]")
+
+    def append(self, opt_id: str, label: str) -> None:
+        self.items.append((opt_id, label))
+
+    def append_text(self, label: str) -> None:
+        self.items.append((label, label))
+
+    def set_active(self, idx: int) -> None:
+        if 0 <= idx < len(self.items):
+            self._active_id, self._active_text = self.items[idx]
+            self.set_label(f"{self._active_text}  [v]")
+
+    def get_active_id(self) -> str:
+        return self._active_id
+
+    def get_active_text(self) -> str:
+        return self._active_text
+
+    def _render(self) -> None:
+        for ch in self.list_box.get_children():
+            self.list_box.remove(ch)
+        q = self.search_ent.get_text().strip().lower() if self.search_ent else ""
+        shown = 0
+        for opt_id, label in self.items:
+            if q and q not in label.lower() and q not in opt_id.lower():
+                continue
+            b = Gtk.Button(label=label)
+            b.get_child().set_xalign(0.0)
+            if opt_id == self._active_id:
+                b.get_style_context().add_class("btn-active")
+            b.connect("clicked", lambda _b, oid=opt_id, lbl=label: self._pick(oid, lbl))
+            self.list_box.pack_start(b, False, False, 0)
+            shown += 1
+            if shown >= 120:
+                break
+        self.list_box.show_all()
+
+    def _pick(self, opt_id: str, label: str) -> None:
+        self._active_id = opt_id
+        self._active_text = label
+        self.set_label(f"{label}  [v]")
+        self.popover.popdown()
+        if self._on_change:
+            self._on_change(opt_id)
+
+
+class SettingsApp(Gtk.Window):
+    def __init__(self, initial_tab: str = "styles") -> None:
+        super().__init__(title="MY-OS // SETTINGS")
+        self.set_wmclass("myos-settings", "myos-settings")
+        apply_window_scale(self, 790, 580)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.styles = load_styles()
+        self.cur_style = active_style_name(self.styles)
+        self.cur_dock = active_dock_mode()
+        self.in_mod = load_mod("myos_in", "/usr/local/bin/myos-input-apply")
+        self.idle_mod = load_mod("myos_idle", "/usr/local/bin/myos-idled")
+        self.lock_mod = load_mod("myos_lock", "/usr/local/bin/myos-lock")
+        self.start_mod = load_mod("myos_start", "/usr/local/bin/myos-autostart")
+        self.input_cfg = self.in_mod.load_input_cfg()
+        self.power_cfg = self.idle_mod.load_power_cfg()
+        self._nl_timer = None
+        self._app_entries: list[dict] = []
+        self._pkg_map: dict[str, str] = {}
+
+        self.css_prov = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), self.css_prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        self.apply_window_css()
+        self.connect("destroy", Gtk.main_quit)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        outer.get_style_context().add_class("app-root")
+        self.add(outer)
+
+        self.rail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.rail.get_style_context().add_class("nav-rail")
+        self.rail.set_size_request(s_px(186), -1)
+        rail = self.rail
+
+        brand = Gtk.Label(label="MY-OS // SETTINGS")
+        brand.get_style_context().add_class("brand-lbl")
+        brand.set_xalign(0)
+        rail.pack_start(brand, False, False, 4)
+
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.NONE)
+        self.nav_btns = {}
+        pages = [
+            ("styles", "01  STYLES"),
+            ("display", "02  DISPLAY / IO"),
+            ("network", "03  NETWORK / BT"),
+            ("apps", "04  APPS & DEFAULTS"),
+            ("system", "05  USERS & TIME"),
+            ("privacy", "06  PRIVACY & ACCESS"),
+        ]
+        for pid, plabel in pages:
+            b = Gtk.Button(label=plabel)
+            b.get_child().set_xalign(0.0)
+            b.connect("clicked", lambda _b, key=pid: self.switch_page(key))
+            rail.pack_start(b, False, False, 0)
+            self.nav_btns[pid] = b
+
+        outer.pack_start(rail, False, False, 0)
+        self.stack.add_named(self.build_styles_page(), "styles")
+        self.stack.add_named(self.build_display_page(), "display")
+        self.stack.add_named(self.build_network_page(), "network")
+        self.stack.add_named(self.build_apps_page(), "apps")
+        self.stack.add_named(self.build_system_page(), "system")
+        self.stack.add_named(self.build_privacy_page(), "privacy")
+        outer.pack_start(self.stack, True, True, 0)
+
+        self.show_all()
+        self.switch_page(initial_tab if initial_tab in self.nav_btns else "styles")
+
+    def apply_window_css(self) -> None:
+        st = self.styles[self.cur_style]
+        css = f"""
+        * {{ border-radius: 0px; font-family: "JetBrains Mono", "Inter", monospace; }}
+        .app-root {{ background: {st["bg"]}; color: {st["ink"]}; }}
+        .nav-rail {{ background: {st["stone"]}; border-right: 2px solid {st["ink"]}; padding: 12px; }}
+        .brand-lbl {{ color: {st["ink"]}; font-weight: 800; font-size: 12px; padding-bottom: 8px; border-bottom: 2px solid {st["ink"]}; }}
+        .page-pad {{ padding: 14px; }}
+        .sec-hdr {{ color: {st["ink"]}; font-weight: 800; font-size: 11px; padding-bottom: 3px; border-bottom: 2px solid {st["ink"]}; }}
+        .card {{ background: {st["surface"]}; border: 2px solid {st["ink"]}; padding: 9px; }}
+        .muted {{ color: {st["muted"]}; font-size: 10px; }}
+        .mono-val {{ color: {st["ink"]}; font-size: 11px; font-weight: 700; }}
+        button {{ background: {st["surface"]}; color: {st["ink"]}; border: 2px solid {st["ink"]}; padding: 4px 10px; font-size: 10px; font-weight: 700; }}
+        button:hover {{ background: {st["accent"]}; color: #121212; }}
+        .btn-active {{ background: {st["accent"]}; color: #121212; border: 2px solid {st["ink"]}; }}
+        .btn-danger {{ background: {st["primary"]}; color: #FFFFFF; }}
+        entry {{ background: {st["bg"]}; color: {st["ink"]}; border: 2px solid {st["ink"]}; padding: 4px 6px; font-size: 10px; }}
+        popover {{ background: {st["surface"]}; border: 2px solid {st["ink"]}; border-radius: 0px; }}
+        scale trough {{ background: {st["stone"]}; border: 1px solid {st["ink"]}; min-height: 8px; }}
+        scale highlight {{ background: {st["accent"]}; }}
+        scale slider {{ background: {st["ink"]}; border: 1px solid {st["ink"]}; min-width: 12px; min-height: 16px; }}
+        textview, textview text {{ background: {st["surface"]}; color: {st["ink"]}; font-size: 10px; }}
+        """
+        self.css_prov.load_from_data(scale_css(css).encode("utf-8"))
+
+    def switch_page(self, key: str) -> None:
+        self.stack.set_visible_child_name(key)
+        for pid, btn in self.nav_btns.items():
+            ctx = btn.get_style_context()
+            if pid == key:
+                ctx.add_class("btn-active")
+            else:
+                ctx.remove_class("btn-active")
+        if key == "network":
+            GLib.idle_add(self.refresh_network_info)
+        elif key == "apps":
+            GLib.idle_add(self.refresh_apps_list)
+        elif key == "system":
+            GLib.idle_add(self.refresh_system_info)
+        elif key == "privacy":
+            GLib.idle_add(self.refresh_privacy_info)
+
+    def build_styles_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.get_style_context().add_class("page-pad")
+
+        h1 = Gtk.Label(label="VISUAL STYLE (8 THEMES)")
+        h1.get_style_context().add_class("sec-hdr")
+        h1.set_xalign(0)
+        box.pack_start(h1, False, False, 0)
+
+        grid = Gtk.Grid(column_spacing=8, row_spacing=8, column_homogeneous=True)
+        self.style_btns = {}
+        for idx, (sid, st) in enumerate(self.styles.items()):
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+            card.get_style_context().add_class("card")
+
+            swatches = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            for col in (st["bg"], st["ink"], st["primary"], st["accent"], st["secondary"]):
+                sw = Gtk.Box()
+                sw.set_size_request(24, 14)
+                sp = Gtk.CssProvider()
+                sp.load_from_data(f"* {{ background-color: {col}; border: 2px solid {st['ink']}; }}".encode("utf-8"))
+                sw.get_style_context().add_provider(sp, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+                swatches.pack_start(sw, False, False, 0)
+            card.pack_start(swatches, False, False, 0)
+
+            lbl = Gtk.Label(label=st["label"])
+            lbl.set_xalign(0)
+            lbl.get_style_context().add_class("mono-val")
+            tag = Gtk.Label(label=st["tag"])
+            tag.set_xalign(0)
+            tag.get_style_context().add_class("muted")
+            card.pack_start(lbl, False, False, 0)
+            card.pack_start(tag, False, False, 0)
+
+            btn = Gtk.Button(label="ACTIVE" if sid == self.cur_style else "APPLY")
+            if sid == self.cur_style:
+                btn.get_style_context().add_class("btn-active")
+            btn.connect("clicked", lambda _b, key=sid: self.on_apply_style(key))
+            card.pack_start(btn, False, False, 0)
+            self.style_btns[sid] = btn
+            grid.attach(card, idx % 2, idx // 2, 1, 1)
+
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc.add(grid)
+        box.pack_start(sc, True, True, 0)
+
+        h2 = Gtk.Label(label="BAR & DOCK LAYOUT")
+        h2.get_style_context().add_class("sec-hdr")
+        h2.set_xalign(0)
+        box.pack_start(h2, False, False, 0)
+
+        dock_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        dock_lbl = Gtk.Label(label="DOCK MODE")
+        dock_lbl.set_width_chars(12)
+        dock_lbl.set_xalign(0)
+        self.dock_picker = PopoverPicker(searchable=False, width=260, height=130, on_change=self.on_apply_dock)
+        dock_opts = [("bottom", "FLOATING DOCK"), ("autohide", "AUTOHIDE DOCK"), ("none", "TOP BAR ONLY")]
+        d_idx = 0
+        for i, (dkey, dlabel) in enumerate(dock_opts):
+            self.dock_picker.append(dkey, dlabel)
+            if dkey == self.cur_dock:
+                d_idx = i
+        self.dock_picker.set_active(d_idx)
+        dock_row.pack_start(dock_lbl, False, False, 0)
+        dock_row.pack_start(self.dock_picker, True, True, 0)
+        box.pack_start(dock_row, False, False, 0)
+
+        tb_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        tb_lbl = Gtk.Label(label="TASKBAR LABELS")
+        tb_lbl.set_width_chars(12)
+        tb_lbl.set_xalign(0)
+        cur_tb = active_taskbar_mode()
+        self.tb_picker = PopoverPicker(searchable=False, width=260, height=130, on_change=self.on_apply_taskbar_mode)
+        tb_opts = [
+            ("auto", "ADAPTIVE (AUTO ICONS >6 APPS)"),
+            ("full", "ALWAYS ICONS + FULL NAMES"),
+            ("icons", "ALWAYS ICONS ONLY"),
+        ]
+        tb_idx = next((i for i, (k, _) in enumerate(tb_opts) if k == cur_tb), 0)
+        for k, v in tb_opts:
+            self.tb_picker.append(k, v)
+        self.tb_picker.set_active(tb_idx)
+        tb_row.pack_start(tb_lbl, False, False, 0)
+        tb_row.pack_start(self.tb_picker, True, True, 0)
+        box.pack_start(tb_row, False, False, 0)
+
+        h3 = Gtk.Label(label="CUSTOM WALLPAPER")
+        h3.get_style_context().add_class("sec-hdr")
+        h3.set_xalign(0)
+        box.pack_start(h3, False, False, 0)
+
+        wp_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        pick_btn = Gtk.Button(label="PICK IMAGE")
+        pick_btn.connect("clicked", self.on_pick_wallpaper)
+        rst_btn = Gtk.Button(label="RESET TO STYLE")
+        rst_btn.connect("clicked", lambda *_: (self.on_apply_style(self.cur_style), self.wp_status.set_text("RESET TO THEME")))
+        self.wp_status = Gtk.Label(label="")
+        self.wp_status.get_style_context().add_class("muted")
+        wp_row.pack_start(pick_btn, False, False, 0)
+        wp_row.pack_start(rst_btn, False, False, 0)
+        wp_row.pack_start(self.wp_status, True, True, 0)
+        box.pack_start(wp_row, False, False, 0)
+        return box
+
+    def on_pick_wallpaper(self, *_) -> None:
+        dlg = Gtk.FileChooserDialog(title="SELECT WALLPAPER", parent=self, action=Gtk.FileChooserAction.OPEN)
+        dlg.add_buttons("CANCEL", Gtk.ResponseType.CANCEL, "SET", Gtk.ResponseType.OK)
+        flt = Gtk.FileFilter()
+        flt.set_name("IMAGES (PNG/JPG/WEBP/AVIF)")
+        flt.add_pixbuf_formats()
+        for pat in ("*.webp", "*.WEBP", "*.avif", "*.AVIF", "*.png", "*.jpg", "*.jpeg"):
+            flt.add_pattern(pat)
+        dlg.add_filter(flt)
+        all_flt = Gtk.FileFilter()
+        all_flt.set_name("ALL FILES")
+        all_flt.add_pattern("*")
+        dlg.add_filter(all_flt)
+
+        dl_dir = os.path.join(HOME, "Downloads")
+        pics_dir = os.path.join(HOME, "Pictures")
+        if os.path.isdir(dl_dir) and any(not x.startswith(".") for x in os.listdir(dl_dir)):
+            dlg.set_current_folder(dl_dir)
+        elif os.path.isdir(pics_dir):
+            dlg.set_current_folder(pics_dir)
+
+        resp = dlg.run()
+        fn = dlg.get_filename() if resp == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        if fn:
+            self.wp_status.set_text("APPLYING...")
+            def work():
+                rc, out = run_cmd(["myos-style", "wallpaper", fn])
+                GLib.idle_add(self.wp_status.set_text, f"SET: {os.path.basename(fn)[:22]}" if rc == 0 else f"ERR: {out[:28]}")
+            threading.Thread(target=work, daemon=True).start()
+
+    def on_apply_style(self, style_id: str) -> None:
+        self.cur_style = style_id
+        for sid, btn in self.style_btns.items():
+            ctx = btn.get_style_context()
+            if sid == style_id:
+                btn.set_label("ACTIVE")
+                ctx.add_class("btn-active")
+            else:
+                btn.set_label("APPLY")
+                ctx.remove_class("btn-active")
+        self.apply_window_css()
+        threading.Thread(target=lambda: run_cmd(["myos-style", "apply", style_id, self.cur_dock]), daemon=True).start()
+
+    def on_apply_dock(self, dock_mode: str) -> None:
+        self.cur_dock = dock_mode
+        threading.Thread(target=lambda: run_cmd(["myos-style", "dock", dock_mode]), daemon=True).start()
+
+    def on_apply_taskbar_mode(self, tb_mode: str) -> None:
+        threading.Thread(target=lambda: run_cmd(["myos-style", "taskbar", tb_mode]), daemon=True).start()
+
+    def _bind_scale_scroll_passthrough(self, scale: Gtk.Scale, sc_win: Gtk.ScrolledWindow) -> None:
+        """Forward vertical scroll over horizontal scales to sc_win instead of altering slider value."""
+        def _on_scroll(_w, ev):
+            vadj = sc_win.get_vadjustment()
+            if vadj is not None:
+                step = max(24.0, vadj.get_step_increment())
+                delta = 0.0
+                if ev.direction == Gdk.ScrollDirection.UP:
+                    delta = -step
+                elif ev.direction == Gdk.ScrollDirection.DOWN:
+                    delta = step
+                elif ev.direction == Gdk.ScrollDirection.SMOOTH:
+                    delta = float(ev.delta_y) * step
+                if delta != 0.0:
+                    hi = max(vadj.get_lower(), vadj.get_upper() - vadj.get_page_size())
+                    vadj.set_value(max(vadj.get_lower(), min(hi, vadj.get_value() + delta)))
+            return True
+
+        scale.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK)
+        scale.connect("scroll-event", _on_scroll)
+
+    def build_display_page(self) -> Gtk.Widget:
+        sc_page = Gtk.ScrolledWindow()
+        sc_page.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.get_style_context().add_class("page-pad")
+        sc_page.add(box)
+
+        h1 = Gtk.Label(label="DISPLAY, NIGHT LIGHT & DESKTOP")
+        h1.get_style_context().add_class("sec-hdr")
+        h1.set_xalign(0)
+        box.pack_start(h1, False, False, 0)
+
+        ab_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        ab_card.get_style_context().add_class("card")
+
+        disp_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.xrandr_combo = PopoverPicker(searchable=False, width=220, height=200)
+        self.output_name, modes, active_idx = self.detect_xrandr()
+        for m in modes:
+            self.xrandr_combo.append_text(m)
+        if modes:
+            self.xrandr_combo.set_active(active_idx)
+        apply_res = Gtk.Button(label="SET MODE")
+        apply_res.get_style_context().add_class("btn-active")
+        apply_res.connect("clicked", self.on_set_res)
+        disp_row.pack_start(Gtk.Label(label=f"OUT {self.output_name}"), False, False, 0)
+        disp_row.pack_start(self.xrandr_combo, True, True, 0)
+        disp_row.pack_start(apply_res, False, False, 0)
+        ab_card.pack_start(disp_row, False, False, 0)
+
+        vol_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        vol_row.pack_start(Gtk.Label(label="VOL"), False, False, 0)
+        vol_sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 2)
+        self._bind_scale_scroll_passthrough(vol_sc, sc_page)
+        vol_sc.set_draw_value(True)
+        rc_v, out_v = run_cmd(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
+        if rc_v == 0 and "Volume:" in out_v:
+            vol_sc.set_value(int(float(out_v.split()[1]) * 100 + 0.5))
+        vol_sc.connect("value-changed", lambda s: subprocess.Popen(["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", f"{int(s.get_value())}%"]))
+        mix_btn = Gtk.Button(label="MIXER")
+        mix_btn.connect("clicked", lambda *_: subprocess.Popen(["pavucontrol"], start_new_session=True))
+        vol_row.pack_start(vol_sc, True, True, 0)
+        vol_row.pack_start(mix_btn, False, False, 0)
+        ab_card.pack_start(vol_row, False, False, 0)
+
+        bri_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bri_row.pack_start(Gtk.Label(label="BRI"), False, False, 0)
+        bri_sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 100, 2)
+        self._bind_scale_scroll_passthrough(bri_sc, sc_page)
+        bri_sc.set_draw_value(True)
+        has_bl = os.path.isdir("/sys/class/backlight") and bool(os.listdir("/sys/class/backlight"))
+        rc_b, out_b = run_cmd(["brightnessctl", "-c", "backlight", "-m"]) if has_bl else (1, "")
+        if rc_b == 0 and "," in out_b:
+            bri_sc.set_value(max(5, int(out_b.splitlines()[0].split(",")[3].rstrip("%"))))
+        else:
+            bri_sc.set_sensitive(False)
+        bri_sc.connect("value-changed", lambda s: subprocess.Popen(["brightnessctl", "-c", "backlight", "-q", "set", f"{max(5, int(s.get_value()))}%"]))
+        bri_row.pack_start(bri_sc, True, True, 0)
+        ab_card.pack_start(bri_row, False, False, 0)
+
+        nl_cfg = self._load_nl_cfg()
+        nl_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.nl_btn = Gtk.Button(label=f"NIGHT LIGHT: {'ON' if nl_cfg['enabled'] else 'OFF'}")
+        if nl_cfg["enabled"]:
+            self.nl_btn.get_style_context().add_class("btn-active")
+        self.nl_btn.connect("clicked", self.on_toggle_night_light)
+        self.nl_int_lbl = Gtk.Label(label=f"WARMTH {nl_cfg['intensity']}%")
+        self.nl_int_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 10, 90, 5)
+        self._bind_scale_scroll_passthrough(self.nl_int_scale, sc_page)
+        self.nl_int_scale.set_draw_value(False)
+        self.nl_int_scale.set_value(nl_cfg["intensity"])
+        self.nl_int_scale.connect("value-changed", self.on_nl_intensity_changed)
+        nl_row.pack_start(self.nl_btn, False, False, 0)
+        nl_row.pack_start(self.nl_int_lbl, False, False, 4)
+        nl_row.pack_start(self.nl_int_scale, True, True, 0)
+        ab_card.pack_start(nl_row, False, False, 0)
+
+        nl_sched_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.nl_sched_btn = Gtk.Button(label=f"SCHEDULE: {'ON' if nl_cfg['schedule'] else 'OFF'}")
+        if nl_cfg["schedule"]:
+            self.nl_sched_btn.get_style_context().add_class("btn-active")
+        self.nl_sched_btn.connect("clicked", self.on_toggle_nl_schedule)
+        self.nl_start_ent = Gtk.Entry(text=nl_cfg.get("start", "21:00"))
+        self.nl_start_ent.set_width_chars(6)
+        self.nl_end_ent = Gtk.Entry(text=nl_cfg.get("end", "06:30"))
+        self.nl_end_ent.set_width_chars(6)
+        nl_save_btn = Gtk.Button(label="SET TIMES")
+        nl_save_btn.connect("clicked", self.on_save_nl_schedule)
+        nl_sched_row.pack_start(self.nl_sched_btn, False, False, 0)
+        nl_sched_row.pack_start(Gtk.Label(label="FROM"), False, False, 0)
+        nl_sched_row.pack_start(self.nl_start_ent, False, False, 0)
+        nl_sched_row.pack_start(Gtk.Label(label="TO"), False, False, 0)
+        nl_sched_row.pack_start(self.nl_end_ent, False, False, 0)
+        nl_sched_row.pack_start(nl_save_btn, False, False, 0)
+        ab_card.pack_start(nl_sched_row, False, False, 0)
+
+        di_on = os.path.exists(os.path.join(CFG_DIR, "desktop_icons")) and open(os.path.join(CFG_DIR, "desktop_icons"), encoding="utf-8").read().strip() == "on"
+        di_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.di_btn = Gtk.Button(label=f"DESKTOP ICONS: {'ON' if di_on else 'OFF'}")
+        if di_on:
+            self.di_btn.get_style_context().add_class("btn-active")
+        self.di_btn.connect("clicked", self.on_toggle_desktop_icons)
+        open_desk = Gtk.Button(label="OPEN ~/Desktop")
+        open_desk.connect("clicked", lambda *_: (os.makedirs(os.path.join(HOME, "Desktop"), exist_ok=True), subprocess.Popen(["pcmanfm", os.path.join(HOME, "Desktop")], start_new_session=True)))
+        di_row.pack_start(self.di_btn, True, True, 0)
+        di_row.pack_start(open_desk, False, False, 0)
+        ab_card.pack_start(di_row, False, False, 0)
+        box.pack_start(ab_card, False, False, 0)
+
+        mice, touchpads = self.in_mod.detect_pointers()
+
+        # MOUSE card
+        h2 = Gtk.Label(label=f"MOUSE ({len(mice)} DETECTED)")
+        h2.get_style_context().add_class("sec-hdr")
+        h2.set_xalign(0)
+        box.pack_start(h2, False, False, 2)
+
+        m_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        m_card.get_style_context().add_class("card")
+        ms_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        ms_row.pack_start(Gtk.Label(label="SPEED"), False, False, 0)
+        m_spd = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, -1.0, 1.0, 0.1)
+        self._bind_scale_scroll_passthrough(m_spd, sc_page)
+        m_spd.set_value(float(self.input_cfg["mouse"]["speed"]))
+        m_spd.connect("value-changed", lambda s: self.update_input("mouse", "speed", round(s.get_value(), 2)))
+        ms_row.pack_start(m_spd, True, True, 0)
+        m_card.pack_start(ms_row, False, False, 0)
+
+        m_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        m_btns.pack_start(self.make_bool_btn("mouse", "natural_scroll", "INVERT SCROLL"), True, True, 0)
+        m_btns.pack_start(self.make_bool_btn("mouse", "flat_accel", "FLAT ACCEL"), True, True, 0)
+        m_btns.pack_start(self.make_bool_btn("mouse", "left_handed", "LEFT-HANDED"), True, True, 0)
+        m_card.pack_start(m_btns, False, False, 0)
+        box.pack_start(m_card, False, False, 0)
+
+        # TOUCHPAD card
+        h3 = Gtk.Label(label=f"TOUCHPAD ({len(touchpads)} DETECTED)")
+        h3.get_style_context().add_class("sec-hdr")
+        h3.set_xalign(0)
+        box.pack_start(h3, False, False, 2)
+
+        t_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        t_card.get_style_context().add_class("card")
+        ts_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        ts_row.pack_start(Gtk.Label(label="SPEED"), False, False, 0)
+        t_spd = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, -1.0, 1.0, 0.1)
+        self._bind_scale_scroll_passthrough(t_spd, sc_page)
+        t_spd.set_value(float(self.input_cfg["touchpad"]["speed"]))
+        t_spd.connect("value-changed", lambda s: self.update_input("touchpad", "speed", round(s.get_value(), 2)))
+        ts_row.pack_start(t_spd, True, True, 0)
+        t_card.pack_start(ts_row, False, False, 0)
+
+        t_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        t_btns.pack_start(self.make_bool_btn("touchpad", "tap", "TAP-CLICK"), True, True, 0)
+        t_btns.pack_start(self.make_bool_btn("touchpad", "natural_scroll", "INVERT SCROLL"), True, True, 0)
+        t_btns.pack_start(self.make_bool_btn("touchpad", "dwt", "PALM REJECT"), True, True, 0)
+        t_card.pack_start(t_btns, False, False, 0)
+        box.pack_start(t_card, False, False, 0)
+        return sc_page
+
+    def make_bool_btn(self, dev_key: str, prop_key: str, prefix: str) -> Gtk.Button:
+        val = bool(self.input_cfg[dev_key][prop_key])
+        btn = Gtk.Button(label=f"{prefix}: {'ON' if val else 'OFF'}")
+        if val:
+            btn.get_style_context().add_class("btn-active")
+        def on_click(_b):
+            new_val = not bool(self.input_cfg[dev_key][prop_key])
+            btn.set_label(f"{prefix}: {'ON' if new_val else 'OFF'}")
+            ctx = btn.get_style_context()
+            ctx.add_class("btn-active") if new_val else ctx.remove_class("btn-active")
+            self.update_input(dev_key, prop_key, new_val)
+        btn.connect("clicked", on_click)
+        return btn
+
+    def update_input(self, dev_key: str, prop_key: str, value) -> None:
+        self.input_cfg[dev_key][prop_key] = value
+        self.in_mod.save_input_cfg(self.input_cfg)
+        self.in_mod.apply_all(self.input_cfg)
+
+    def detect_xrandr(self) -> tuple[str, list[str], int]:
+        _, out = run_cmd(["xrandr", "--query"])
+        out_name = "Virtual-1"
+        modes = []
+        active_idx = 0
+        capturing = False
+        for line in out.splitlines():
+            if " connected" in line:
+                out_name = line.split()[0]
+                capturing = True
+            elif capturing and line.startswith("   "):
+                m = line.strip().split()[0]
+                if re.match(r"^\d+x\d+$", m) and m not in modes:
+                    if "*" in line:
+                        active_idx = len(modes)
+                    modes.append(m)
+            elif capturing:
+                break
+        return out_name, modes, active_idx
+
+    def on_set_res(self, *_) -> None:
+        mode = self.xrandr_combo.get_active_text()
+        if mode and self.output_name:
+            run_cmd(["xrandr", "--output", self.output_name, "--mode", mode])
+
+    def _load_nl_cfg(self) -> dict:
+        cfg = {"enabled": False, "intensity": 50, "schedule": False, "start": "21:00", "end": "06:30"}
+        p = os.path.join(CFG_DIR, "night_light.json")
+        if os.path.exists(p):
+            try:
+                cfg.update(json.load(open(p, encoding="utf-8")))
+            except Exception:
+                pass
+        elif os.path.exists(os.path.join(CFG_DIR, "night_light")):
+            cfg["enabled"] = open(os.path.join(CFG_DIR, "night_light"), encoding="utf-8").read().strip() == "on"
+        return cfg
+
+    def on_toggle_night_light(self, *_) -> None:
+        run_cmd(["myos-osd", "night", "toggle"])
+        nl = self._load_nl_cfg()
+        self.nl_btn.set_label(f"NIGHT LIGHT: {'ON' if nl['enabled'] else 'OFF'}")
+        ctx = self.nl_btn.get_style_context()
+        ctx.add_class("btn-active") if nl["enabled"] else ctx.remove_class("btn-active")
+
+    def on_nl_intensity_changed(self, scale: Gtk.Scale) -> None:
+        val = int(scale.get_value())
+        self.nl_int_lbl.set_text(f"WARMTH {val}%")
+        if self._nl_timer:
+            GLib.source_remove(self._nl_timer)
+        def _apply():
+            self._nl_timer = None
+            subprocess.Popen(["myos-osd", "night", "intensity", str(val)])
+            return False
+        self._nl_timer = GLib.timeout_add(120, _apply)
+
+    def _apply_nl_sched(self, enabled: bool) -> None:
+        s = self.nl_start_ent.get_text().strip() or "21:00"
+        e = self.nl_end_ent.get_text().strip() or "06:30"
+        if not re.match(r"^\d{2}:\d{2}$", s) or not re.match(r"^\d{2}:\d{2}$", e):
+            return
+        run_cmd(["myos-osd", "night", "schedule", "on" if enabled else "off", s, e])
+        nl = self._load_nl_cfg()
+        self.nl_sched_btn.set_label(f"SCHEDULE: {'ON' if nl['schedule'] else 'OFF'}")
+        ctx_s = self.nl_sched_btn.get_style_context()
+        ctx_s.add_class("btn-active") if nl["schedule"] else ctx_s.remove_class("btn-active")
+        self.nl_btn.set_label(f"NIGHT LIGHT: {'ON' if nl['enabled'] else 'OFF'}")
+        ctx_n = self.nl_btn.get_style_context()
+        ctx_n.add_class("btn-active") if nl["enabled"] else ctx_n.remove_class("btn-active")
+
+    def on_toggle_nl_schedule(self, *_) -> None:
+        nl = self._load_nl_cfg()
+        self._apply_nl_sched(not bool(nl.get("schedule", False)))
+
+    def on_save_nl_schedule(self, *_) -> None:
+        nl = self._load_nl_cfg()
+        self._apply_nl_sched(bool(nl.get("schedule", False)) or True)
+
+    def on_toggle_desktop_icons(self, *_) -> None:
+        os.makedirs(CFG_DIR, exist_ok=True)
+        flag = os.path.join(CFG_DIR, "desktop_icons")
+        cur_on = os.path.exists(flag) and open(flag, encoding="utf-8").read().strip() == "on"
+        new_on = not cur_on
+        with open(flag, "w", encoding="utf-8") as f:
+            f.write("on\n" if new_on else "off\n")
+        self.di_btn.set_label(f"DESKTOP ICONS: {'ON' if new_on else 'OFF'}")
+        ctx = self.di_btn.get_style_context()
+        ctx.add_class("btn-active") if new_on else ctx.remove_class("btn-active")
+        run_cmd(["myos-style", "sync"])
+        if new_on:
+            os.makedirs(os.path.join(HOME, "Desktop"), exist_ok=True)
+            subprocess.Popen(["/usr/local/bin/myos-desktop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        else:
+            subprocess.run(["pkill", "-f", "/usr/local/bin/myos-desktop"], check=False)
+            wp = os.path.join(CFG_DIR, "wallpaper.png")
+            if os.path.exists(wp):
+                subprocess.Popen(["feh", "--no-fehbg", "--bg-fill", wp], start_new_session=True)
+
+    def build_network_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.get_style_context().add_class("page-pad")
+        h1 = Gtk.Label(label="WIRED, WI-FI & BLUETOOTH")
+        h1.get_style_context().add_class("sec-hdr")
+        h1.set_xalign(0)
+        box.pack_start(h1, False, False, 0)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        qp = Gtk.Button(label="OPEN QUICK PANEL")
+        qp.get_style_context().add_class("btn-active")
+        qp.connect("clicked", lambda *_: subprocess.Popen(["myos-quickpanel"], start_new_session=True))
+        nm = Gtk.Button(label="ADVANCED NETWORK")
+        nm.connect("clicked", lambda *_: subprocess.Popen(["nm-connection-editor"], start_new_session=True))
+        rf = Gtk.Button(label="REFRESH")
+        rf.connect("clicked", lambda *_: self.refresh_network_info())
+        btn_row.pack_start(qp, True, True, 0)
+        btn_row.pack_start(nm, True, True, 0)
+        btn_row.pack_start(rf, False, False, 0)
+        box.pack_start(btn_row, False, False, 0)
+
+        self.net_tv = Gtk.TextView()
+        self.net_tv.set_editable(False)
+        self.net_tv.set_cursor_visible(False)
+        sc = Gtk.ScrolledWindow()
+        sc.add(self.net_tv)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        card.get_style_context().add_class("card")
+        card.pack_start(sc, True, True, 0)
+        box.pack_start(card, True, True, 0)
+        return box
+
+    def refresh_network_info(self) -> None:
+        _, dev = run_cmd(["nmcli", "dev", "status"])
+        _, ips = run_cmd(["ip", "-brief", "addr"])
+        _, rf = run_cmd(["rfkill", "list"])
+        _, bt = run_cmd(["bluetoothctl", "show"])
+        self.net_tv.get_buffer().set_text(f"[NMCLI]\n{dev}\n\n[IP]\n{ips}\n\n[RFKILL]\n{rf}\n\n[BLUETOOTH]\n{bt}")
+
+    def build_system_page(self) -> Gtk.Widget:
+        sc_page = Gtk.ScrolledWindow()
+        sc_page.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.get_style_context().add_class("page-pad")
+        sc_page.add(box)
+
+        # 1. PC Identity, Date/Time & Timezone
+        hid = Gtk.Label(label="PC NAME, DATE, TIMEZONE & CLOCK")
+        hid.get_style_context().add_class("sec-hdr")
+        hid.set_xalign(0)
+        box.pack_start(hid, False, False, 0)
+
+        id_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        id_card.get_style_context().add_class("card")
+
+        pc_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        pc_lbl = Gtk.Label(label="PC NAME")
+        pc_lbl.set_width_chars(9)
+        pc_lbl.set_xalign(0)
+        cur_host = open("/etc/hostname", encoding="utf-8").read().strip() if os.path.exists("/etc/hostname") else "my-os"
+        self.host_ent = Gtk.Entry(text=cur_host)
+        ren_btn = Gtk.Button(label="RENAME PC")
+        ren_btn.get_style_context().add_class("btn-active")
+        ren_btn.connect("clicked", self.on_rename_pc)
+        pc_row.pack_start(pc_lbl, False, False, 0)
+        pc_row.pack_start(self.host_ent, True, True, 0)
+        pc_row.pack_start(ren_btn, False, False, 0)
+        id_card.pack_start(pc_row, False, False, 0)
+        pc_note = Gtk.Label(label="PC name (hostname) is shared across all users; usernames are per account.", xalign=0)
+        pc_note.get_style_context().add_class("muted")
+        id_card.pack_start(pc_note, False, False, 0)
+
+        now_dt = datetime.datetime.now()
+        dt_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        dt_lbl = Gtk.Label(label="DATE/TIME")
+        dt_lbl.set_width_chars(9)
+        dt_lbl.set_xalign(0)
+        self.date_ent = Gtk.Entry(text=now_dt.strftime("%Y-%m-%d"))
+        self.date_ent.set_width_chars(11)
+        self.time_ent = Gtk.Entry(text=now_dt.strftime("%H:%M:%S"))
+        self.time_ent.set_width_chars(9)
+        dt_btn = Gtk.Button(label="SET DATE & TIME")
+        dt_btn.get_style_context().add_class("btn-active")
+        dt_btn.connect("clicked", self.on_set_datetime)
+        dt_row.pack_start(dt_lbl, False, False, 0)
+        dt_row.pack_start(self.date_ent, True, True, 0)
+        dt_row.pack_start(self.time_ent, True, True, 0)
+        dt_row.pack_start(dt_btn, False, False, 0)
+        id_card.pack_start(dt_row, False, False, 0)
+
+        tz_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        tz_lbl = Gtk.Label(label="TIMEZONE")
+        tz_lbl.set_width_chars(9)
+        tz_lbl.set_xalign(0)
+        self.tz_picker = PopoverPicker(searchable=True, width=260, height=190)
+        cur_tz = open("/etc/timezone", encoding="utf-8").read().strip() if os.path.exists("/etc/timezone") else "UTC"
+        self.tz_picker.append_text(cur_tz)
+        self.tz_picker.set_active(0)
+        self._populate_timezones_async(cur_tz)
+        tz_btn = Gtk.Button(label="SET TZ")
+        tz_btn.connect("clicked", self.on_set_timezone)
+        _, ntp_v = run_cmd(["timedatectl", "show", "-p", "NTP", "--value"])
+        self.ntp_on = ntp_v.strip().lower() == "yes"
+        self.ntp_btn = Gtk.Button(label=f"NTP: {'ON' if self.ntp_on else 'OFF'}")
+        if self.ntp_on:
+            self.ntp_btn.get_style_context().add_class("btn-active")
+        self.ntp_btn.connect("clicked", self.on_toggle_ntp)
+        tz_row.pack_start(tz_lbl, False, False, 0)
+        tz_row.pack_start(self.tz_picker, True, True, 0)
+        tz_row.pack_start(tz_btn, False, False, 0)
+        tz_row.pack_start(self.ntp_btn, False, False, 0)
+        id_card.pack_start(tz_row, False, False, 0)
+
+        self.id_status = Gtk.Label(label=f"CURRENT USER: {getpass.getuser()} // HOST: {cur_host}")
+        self.id_status.get_style_context().add_class("muted")
+        self.id_status.set_xalign(0)
+        self.id_status.set_line_wrap(True)
+        id_card.pack_start(self.id_status, False, False, 0)
+        box.pack_start(id_card, False, False, 0)
+
+        # 2. Multi-User Accounts
+        hu = Gtk.Label(label="USER ACCOUNTS (MULTIPLE USERS)")
+        hu.get_style_context().add_class("sec-hdr")
+        hu.set_xalign(0)
+        box.pack_start(hu, False, False, 0)
+
+        u_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        u_card.get_style_context().add_class("card")
+
+        mu_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.multi_btn = Gtk.Button(label="MULTI-USER: ON")
+        self.multi_btn.connect("clicked", self.on_toggle_multiuser)
+        self.guest_btn = Gtk.Button(label="GUEST MODE (FRESH)")
+        self.guest_btn.connect("clicked", self.on_guest_toggle)
+        mu_row.pack_start(self.multi_btn, True, True, 0)
+        mu_row.pack_start(self.guest_btn, True, True, 0)
+        u_card.pack_start(mu_row, False, False, 0)
+
+        self.users_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        u_card.pack_start(self.users_box, False, False, 0)
+
+        self.add_u_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.new_u_ent = Gtk.Entry(placeholder_text="NEW USERNAME")
+        self.new_u_ent.set_width_chars(12)
+        self.new_p_ent = Gtk.Entry(placeholder_text="ASCII PASS")
+        self.new_p_ent.set_visibility(False)
+        self.new_p_ent.set_input_hints(Gtk.InputHints.NO_EMOJI)
+        self.new_p_ent.connect("insert-text", self._on_user_pw_insert)
+        self.new_p_ent.set_width_chars(11)
+        self.new_u_adm = Gtk.CheckButton(label="ADMIN")
+        add_btn = Gtk.Button(label="+ ADD USER")
+        add_btn.get_style_context().add_class("btn-active")
+        add_btn.connect("clicked", self.on_add_user)
+        self.add_u_row.pack_start(self.new_u_ent, True, True, 0)
+        self.add_u_row.pack_start(self.new_p_ent, True, True, 0)
+        self.add_u_row.pack_start(self.new_u_adm, False, False, 0)
+        self.add_u_row.pack_start(add_btn, False, False, 0)
+        u_card.pack_start(self.add_u_row, False, False, 0)
+
+        self.user_status = Gtk.Label(label="")
+        self.user_status.get_style_context().add_class("muted")
+        self.user_status.set_xalign(0)
+        self.user_status.set_line_wrap(True)
+        u_card.pack_start(self.user_status, False, False, 0)
+        box.pack_start(u_card, False, False, 0)
+
+        # 3. Power / Idle Sleep / Auto-lock (PopoverPicker dropdown menus)
+        hp = Gtk.Label(label="POWER, SLEEP & AUTO-LOCK")
+        hp.get_style_context().add_class("sec-hdr")
+        hp.set_xalign(0)
+        box.pack_start(hp, False, False, 0)
+
+        p_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        p_card.get_style_context().add_class("card")
+
+        opts_scr = [(0, "NEVER"), (1, "1 MINUTE"), (5, "5 MINUTES"), (10, "10 MINUTES"), (15, "15 MINUTES"), (30, "30 MINUTES")]
+        opts_sus = [(0, "NEVER"), (10, "10 MINUTES"), (15, "15 MINUTES"), (30, "30 MINUTES"), (60, "60 MINUTES")]
+
+        for lbl_txt, cfg_key, opts in [
+            ("AUTO-LOCK", "lock_after_min", opts_scr),
+            ("SCREEN OFF", "screen_off_min", opts_scr),
+            ("SLEEP IDLE", "suspend_after_min", opts_sus),
+        ]:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            lbl = Gtk.Label(label=lbl_txt)
+            lbl.set_width_chars(12)
+            lbl.set_xalign(0)
+            picker = PopoverPicker(searchable=False, width=220, height=190, on_change=lambda v, k=cfg_key: self.on_power_timer_changed(k, int(v)))
+            cur_v = int(self.power_cfg.get(cfg_key, 0))
+            sel_i = 0
+            for idx, (mins, label) in enumerate(opts):
+                picker.append(str(mins), label)
+                if mins == cur_v:
+                    sel_i = idx
+            picker.set_active(sel_i)
+            row.pack_start(lbl, False, False, 0)
+            row.pack_start(picker, True, True, 0)
+            p_card.pack_start(row, False, False, 0)
+
+        pwr_mode_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        pm_lbl = Gtk.Label(label="POWER MODE")
+        pm_lbl.set_width_chars(12)
+        pm_lbl.set_xalign(0)
+        pwr_mode_row.pack_start(pm_lbl, False, False, 0)
+        cur_pp = open("/etc/myos_power_profile", encoding="utf-8").read().strip() if os.path.exists("/etc/myos_power_profile") else "balanced"
+        self.pp_picker = PopoverPicker(searchable=False, width=220, height=120, on_change=self.on_set_power_profile)
+        pp_opts = [("powersave", "POWER SAVER"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE")]
+        pp_idx = 1
+        for idx, (pkey, plbl) in enumerate(pp_opts):
+            self.pp_picker.append(pkey, plbl)
+            if pkey == cur_pp:
+                pp_idx = idx
+        self.pp_picker.set_active(pp_idx)
+        pwr_mode_row.pack_start(self.pp_picker, True, True, 0)
+        p_card.pack_start(pwr_mode_row, False, False, 0)
+
+        lid_val, pwr_val = self._read_power_keys_cfg()
+        self._cur_lid_act = lid_val
+        self._cur_pwr_act = pwr_val
+        key_opts = [
+            ("suspend", "SUSPEND (SLEEP)"),
+            ("lock", "LOCK SCREEN"),
+            ("poweroff", "SHUT DOWN (POWER OFF)"),
+            ("hibernate", "HIBERNATE"),
+            ("ignore", "DO NOTHING"),
+        ]
+        is_laptop = os.path.isdir("/proc/acpi/button/lid") or any(
+            os.path.basename(p).startswith("BAT") for p in glob.glob("/sys/class/power_supply/*")
+        )
+        if is_laptop:
+            lid_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            ld_lbl = Gtk.Label(label="LID CLOSE")
+            ld_lbl.set_width_chars(12)
+            ld_lbl.set_xalign(0)
+            self.lid_picker = PopoverPicker(searchable=False, width=220, height=160, on_change=lambda v: self.on_set_power_keys(v, None))
+            li = next((i for i, (k, _) in enumerate(key_opts) if k == lid_val), 0)
+            for k, v in key_opts:
+                self.lid_picker.append(k, v)
+            self.lid_picker.set_active(li)
+            lid_row.pack_start(ld_lbl, False, False, 0)
+            lid_row.pack_start(self.lid_picker, True, True, 0)
+            p_card.pack_start(lid_row, False, False, 0)
+
+        pk_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        pk_lbl = Gtk.Label(label="POWER BTN")
+        pk_lbl.set_width_chars(12)
+        pk_lbl.set_xalign(0)
+        self.pwrk_picker = PopoverPicker(searchable=False, width=220, height=160, on_change=lambda v: self.on_set_power_keys(None, v))
+        pi = next((i for i, (k, _) in enumerate(key_opts) if k == pwr_val), 2)
+        for k, v in key_opts:
+            self.pwrk_picker.append(k, v)
+        self.pwrk_picker.set_active(pi)
+        pk_row.pack_start(pk_lbl, False, False, 0)
+        pk_row.pack_start(self.pwrk_picker, True, True, 0)
+        p_card.pack_start(pk_row, False, False, 0)
+
+        self.sys_bat_lbl = Gtk.Label(label="")
+        self.sys_bat_lbl.get_style_context().add_class("muted")
+        self.sys_bat_lbl.set_xalign(0)
+        p_card.pack_start(self.sys_bat_lbl, False, False, 0)
+
+        pwr_act = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lk_now = Gtk.Button(label="LOCK NOW")
+        lk_now.connect("clicked", lambda *_: subprocess.Popen(["myos-lock"], start_new_session=True))
+        sl_now = Gtk.Button(label="SLEEP NOW")
+        sl_now.get_style_context().add_class("btn-danger")
+        sl_now.connect("clicked", lambda *_: subprocess.Popen(["sh", "-c", "myos-lock & sleep 0.4; systemctl suspend"], start_new_session=True))
+        pwr_act.pack_start(lk_now, True, True, 0)
+        pwr_act.pack_start(sl_now, True, True, 0)
+        p_card.pack_start(pwr_act, False, False, 0)
+        box.pack_start(p_card, False, False, 0)
+
+        # 4. Boot Auth & My Password Change
+        ha = Gtk.Label(label="LOGIN SCREEN & MY PASSWORD")
+        ha.get_style_context().add_class("sec-hdr")
+        ha.set_xalign(0)
+        box.pack_start(ha, False, False, 0)
+
+        a_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        a_card.get_style_context().add_class("card")
+
+        boot_path = os.path.join(CFG_DIR, "boot_auth")
+        boot_on = not (os.path.exists(boot_path) and open(boot_path, encoding="utf-8").read().strip() == "off")
+        self.boot_btn = Gtk.Button(label=f"BOOT LOGIN SCREEN: {'ON' if boot_on else 'OFF'}")
+        if boot_on:
+            self.boot_btn.get_style_context().add_class("btn-active")
+        self.boot_btn.connect("clicked", self.on_toggle_boot_auth)
+        a_card.pack_start(self.boot_btn, False, False, 0)
+
+        pw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.pw_cur = Gtk.Entry(placeholder_text="CURRENT")
+        self.pw_new = Gtk.Entry(placeholder_text="NEW PASS")
+        self.pw_cnf = Gtk.Entry(placeholder_text="CONFIRM")
+        for e in (self.pw_cur, self.pw_new, self.pw_cnf):
+            e.set_visibility(False)
+            e.set_input_hints(Gtk.InputHints.NO_EMOJI)
+            e.connect("insert-text", self._on_pw_insert_text)
+            e.set_width_chars(10)
+        chg_btn = Gtk.Button(label="SET PASSWORD")
+        chg_btn.get_style_context().add_class("btn-active")
+        chg_btn.connect("clicked", self.on_change_password)
+        pw_row.pack_start(self.pw_cur, True, True, 0)
+        pw_row.pack_start(self.pw_new, True, True, 0)
+        pw_row.pack_start(self.pw_cnf, True, True, 0)
+        pw_row.pack_start(chg_btn, False, False, 0)
+        a_card.pack_start(pw_row, False, False, 0)
+
+        self.pw_status = Gtk.Label(label="GUEST ACCOUNT USES NO PASSWORD" if getpass.getuser() == "guest" else "")
+        self.pw_status.get_style_context().add_class("muted")
+        self.pw_status.set_xalign(0)
+        a_card.pack_start(self.pw_status, False, False, 0)
+        box.pack_start(a_card, False, False, 0)
+
+        # 5. System Telemetry & Tools
+        hs = Gtk.Label(label="SYSTEM TELEMETRY, TOOLS & KEYS")
+        hs.get_style_context().add_class("sec-hdr")
+        hs.set_xalign(0)
+        box.pack_start(hs, False, False, 0)
+
+        self.sys_tv = Gtk.TextView()
+        self.sys_tv.set_editable(False)
+        self.sys_tv.set_cursor_visible(False)
+        sc = Gtk.ScrolledWindow()
+        sc.set_size_request(-1, 145)
+        sc.add(self.sys_tv)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        card.get_style_context().add_class("card")
+        card.pack_start(sc, True, True, 0)
+        box.pack_start(card, True, True, 0)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        nf = Gtk.Button(label="NOTIFICATIONS")
+        nf.connect("clicked", lambda *_: subprocess.Popen(["myos-notif"], start_new_session=True))
+        sr = Gtk.Button(label="SEARCH")
+        sr.connect("clicked", lambda *_: subprocess.Popen(["myos-search"], start_new_session=True))
+        deb = Gtk.Button(label="INSTALL .DEB")
+        deb.connect("clicked", lambda *_: subprocess.Popen(["myos-debinstall"], start_new_session=True))
+        tm = Gtk.Button(label="TASKS")
+        tm.connect("clicked", lambda *_: subprocess.Popen(["myos-tasks"], start_new_session=True))
+        rf = Gtk.Button(label="REFRESH")
+        rf.connect("clicked", lambda *_: self.refresh_system_info())
+        for b in (nf, sr, deb, tm, rf):
+            btn_row.pack_start(b, True, True, 0)
+        if os.path.isfile("/run/live/medium/live/filesystem.squashfs"):
+            inst_b = Gtk.Button(label="INSTALL OS")
+            inst_b.get_style_context().add_class("btn-danger")
+            inst_b.connect("clicked", lambda *_: subprocess.Popen(["myos-install"], start_new_session=True))
+            btn_row.pack_start(inst_b, True, True, 0)
+        box.pack_start(btn_row, False, False, 0)
+
+        self.refresh_users()
+        return sc_page
+
+    def _populate_timezones_async(self, cur_tz: str) -> None:
+        def work():
+            _, tzs_raw = run_cmd(["timedatectl", "list-timezones"])
+            tz_list = [l.strip() for l in tzs_raw.splitlines() if l.strip()] if tzs_raw else []
+            if not tz_list:
+                tz_list = ["UTC", "Asia/Kolkata", "America/New_York", "Europe/London", "Asia/Tokyo"]
+            def apply_ui():
+                chosen = self.tz_picker.get_active_text() or cur_tz
+                self.tz_picker.remove_all()
+                tz_idx = 0
+                for i, tz in enumerate(tz_list):
+                    self.tz_picker.append_text(tz)
+                    if tz == chosen:
+                        tz_idx = i
+                self.tz_picker.set_active(tz_idx)
+                return False
+            GLib.idle_add(apply_ui)
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_power_timer_changed(self, key: str, mins: int) -> None:
+        self.power_cfg[key] = mins
+        self.idle_mod.save_power_cfg(self.power_cfg)
+        self.idle_mod.apply_xset(self.power_cfg)
+
+    def on_set_power_profile(self, mode: str) -> None:
+        def work():
+            run_cmd(["pkexec", "/usr/local/bin/myos-powerprofile", "set", mode])
+        threading.Thread(target=work, daemon=True).start()
+
+    def _read_power_keys_cfg(self) -> tuple[str, str]:
+        lid, pwr = "suspend", "poweroff"
+        p = "/etc/systemd/logind.conf.d/myos.conf"
+        if os.path.exists(p):
+            try:
+                for line in open(p, encoding="utf-8", errors="ignore"):
+                    s = line.strip()
+                    if s.startswith("HandleLidSwitch="):
+                        lid = s.split("=", 1)[1].strip().lower()
+                    elif s.startswith("HandlePowerKey="):
+                        pwr = s.split("=", 1)[1].strip().lower()
+            except OSError:
+                pass
+        return lid, pwr
+
+    def on_set_power_keys(self, lid_v: str | None, pwr_v: str | None) -> None:
+        if lid_v is not None:
+            self._cur_lid_act = lid_v
+        if pwr_v is not None:
+            self._cur_pwr_act = pwr_v
+        def work():
+            rc, out = run_cmd(["pkexec", "/usr/local/bin/myos-admin", "power-keys", self._cur_lid_act, self._cur_pwr_act])
+            if rc == 0:
+                GLib.idle_add(self.id_status.set_text, f"BUTTON ACTIONS SAVED (LID={self._cur_lid_act.upper()} / PWR={self._cur_pwr_act.upper()})")
+            else:
+                GLib.idle_add(self.id_status.set_text, f"POWER CFG ERR: {out[:40]}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_set_datetime(self, *_) -> None:
+        d_s = self.date_ent.get_text().strip()
+        t_s = self.time_ent.get_text().strip()
+        if len(t_s.split(":")) == 2:
+            t_s += ":00"
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", d_s) or not re.match(r"^\d{2}:\d{2}:\d{2}$", t_s):
+            self.id_status.set_text("USE YYYY-MM-DD AND HH:MM:SS")
+            return
+        self.id_status.set_text("UPDATING DATE & TIME...")
+        def work():
+            rc, out = run_cmd(["pkexec", "/usr/local/bin/myos-admin", "set-datetime", d_s, t_s])
+            if rc == 0:
+                self.ntp_on = False
+                def _ui():
+                    self.ntp_btn.set_label("NTP: OFF")
+                    self.ntp_btn.get_style_context().remove_class("btn-active")
+                    self.id_status.set_text(f"DATE/TIME SET: {d_s} {t_s}")
+                GLib.idle_add(_ui)
+            else:
+                GLib.idle_add(self.id_status.set_text, f"TIME ERR: {out[:40]}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_rename_pc(self, *_) -> None:
+        host = self.host_ent.get_text().strip()
+        if not host or not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$", host):
+            self.id_status.set_text("INVALID PC NAME (USE LETTERS, DIGITS, OR HYPHENS)")
+            return
+        self.id_status.set_text("RENAMING PC...")
+        def work():
+            rc, out = run_cmd(["pkexec", "/usr/local/bin/myos-admin", "hostname", host])
+            if rc == 0:
+                GLib.idle_add(self.id_status.set_text, f"CURRENT USER: {getpass.getuser()} // HOST: {host}")
+                GLib.idle_add(self.refresh_system_info)
+            else:
+                GLib.idle_add(self.id_status.set_text, f"RENAME FAILED: {out[:40]}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_set_timezone(self, *_) -> None:
+        tz = self.tz_picker.get_active_text()
+        if not tz:
+            return
+        self.id_status.set_text(f"SETTING TIMEZONE {tz}...")
+        def work():
+            rc, out = run_cmd(["pkexec", "/usr/local/bin/myos-admin", "timezone", tz])
+            GLib.idle_add(self.id_status.set_text, f"TIMEZONE SET: {tz}" if rc == 0 else f"TZ ERR: {out[:40]}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_toggle_ntp(self, *_) -> None:
+        new_ntp = not self.ntp_on
+        def work():
+            rc, out = run_cmd(["pkexec", "/usr/local/bin/myos-admin", "ntp", "on" if new_ntp else "off"])
+            if rc == 0:
+                self.ntp_on = new_ntp
+                GLib.idle_add(self.ntp_btn.set_label, f"NTP: {'ON' if new_ntp else 'OFF'}")
+                def upd_cls():
+                    ctx = self.ntp_btn.get_style_context()
+                    ctx.add_class("btn-active") if new_ntp else ctx.remove_class("btn-active")
+                GLib.idle_add(upd_cls)
+            else:
+                GLib.idle_add(self.id_status.set_text, f"NTP ERR: {out[:40]}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def _is_multiuser_on(self) -> bool:
+        if os.path.exists("/etc/myos_multiuser"):
+            try:
+                return open("/etc/myos_multiuser", "r", encoding="utf-8").read().strip().lower() != "off"
+            except OSError:
+                pass
+        return True
+
+    def _list_human_users(self) -> list[dict]:
+        sudo_members = set()
+        if os.path.exists("/etc/group"):
+            for line in open("/etc/group", encoding="utf-8"):
+                parts = line.strip().split(":")
+                if parts[0] == "sudo" and len(parts) >= 4:
+                    sudo_members = {u for u in parts[3].split(",") if u}
+        boot_user = ""
+        al_path = "/etc/systemd/system/getty@tty1.service.d/autologin.conf"
+        if os.path.exists(al_path):
+            m = re.search(r"--autologin\s+(\S+)", open(al_path, encoding="utf-8").read())
+            if m:
+                boot_user = m.group(1)
+        users = []
+        for line in open("/etc/passwd", encoding="utf-8"):
+            parts = line.strip().split(":")
+            if len(parts) >= 3:
+                uid = int(parts[2])
+                if 1000 <= uid < 60000 and parts[0] not in ("nobody", "guest"):
+                    users.append({
+                        "name": parts[0],
+                        "uid": uid,
+                        "admin": parts[0] in sudo_members,
+                        "boot": parts[0] == boot_user,
+                    })
+        return users
+
+    def on_toggle_multiuser(self, *_) -> None:
+        new_on = not self._is_multiuser_on()
+        self._admin_call(["multiuser", "on" if new_on else "off"], f"MULTI-USER MODE: {'ON' if new_on else 'OFF'}")
+
+    def _primary_owner(self, users: list[dict]) -> str:
+        pm = "/etc/myos_primary_user"
+        names = [u["name"] for u in users]
+        if os.path.exists(pm):
+            try:
+                cand = open(pm, "r", encoding="utf-8").read().strip()
+                if cand in names:
+                    return cand
+            except OSError:
+                pass
+        return names[0] if names else "user"
+
+    def refresh_users(self) -> None:
+        for ch in self.users_box.get_children():
+            self.users_box.remove(ch)
+        me = getpass.getuser()
+        multi_on = self._is_multiuser_on()
+        users = self._list_human_users()
+        owner = self._primary_owner(users)
+        is_owner = me == owner
+
+        if hasattr(self, "multi_btn"):
+            self.multi_btn.set_label(f"MULTI-USER: {'ON' if multi_on else 'OFF'}")
+            self.multi_btn.set_sensitive(is_owner)
+            ctx = self.multi_btn.get_style_context()
+            ctx.add_class("btn-active") if multi_on else ctx.remove_class("btn-active")
+        if hasattr(self, "guest_btn"):
+            self.guest_btn.set_sensitive(multi_on and me != "guest")
+            self.guest_btn.set_label("EXIT GUEST" if me == "guest" else "GUEST MODE (FRESH)")
+            if me == "guest":
+                self.guest_btn.set_sensitive(True)
+        if hasattr(self, "add_u_row"):
+            self.add_u_row.set_visible(multi_on and is_owner)
+
+        for u in users:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            tags = []
+            if u["name"] == owner:
+                tags.append("OWNER")
+            if u["name"] == me:
+                tags.append("ACTIVE")
+            if u["admin"]:
+                tags.append("ADMIN")
+            if u["boot"]:
+                tags.append("BOOT")
+            lbl = Gtk.Label(label=f"{u['name']} ({','.join(tags) or 'STD'})", xalign=0)
+            lbl.get_style_context().add_class("mono-val")
+            row.pack_start(lbl, True, True, 0)
+
+            ren_u = Gtk.Button(label="RENAME")
+            ren_u.set_sensitive(me != "guest" and (is_owner or u["name"] == me))
+            ren_u.connect("clicked", lambda _b, n=u["name"]: self.on_rename_user(n))
+
+            role_b = Gtk.Button(label="DEMOTE" if u["admin"] else "ADMIN")
+            role_b.set_sensitive(is_owner and u["name"] != owner and multi_on)
+            role_b.connect("clicked", lambda _b, n=u["name"], adm=not u["admin"]: self._admin_call(["set-role", n, "1" if adm else "0"], f"ROLE UPDATED: {n}"))
+
+            boot_b = Gtk.Button(label="BOOT")
+            boot_b.set_sensitive(is_owner and not u["boot"] and multi_on)
+            boot_b.connect("clicked", lambda _b, n=u["name"]: self._admin_call(["set-autologin", n], f"DEFAULT BOOT USER: {n}"))
+
+            sw_b = Gtk.Button(label="SWITCH")
+            sw_b.get_style_context().add_class("btn-active")
+            sw_b.set_sensitive(u["name"] != me and (multi_on or me == "guest"))
+            sw_b.connect("clicked", lambda _b, n=u["name"]: self.on_switch_user(n))
+
+            del_b = Gtk.Button(label="DEL")
+            del_b.get_style_context().add_class("btn-danger")
+            del_b.set_sensitive(is_owner and u["name"] != owner and len(users) > 1 and multi_on)
+            del_b.connect("clicked", lambda _b, n=u["name"]: self.on_delete_user(n))
+
+            row.pack_end(del_b, False, False, 0)
+            row.pack_end(boot_b, False, False, 0)
+            row.pack_end(sw_b, False, False, 0)
+            row.pack_end(role_b, False, False, 0)
+            row.pack_end(ren_u, False, False, 0)
+            self.users_box.pack_start(row, False, False, 0)
+        self.users_box.show_all()
+
+    def _admin_call(self, args: list[str], ok_msg: str) -> None:
+        def work():
+            res = subprocess.run(["pkexec", "/usr/local/bin/myos-admin"] + args, capture_output=True, text=True, check=False)
+            if res.returncode == 0:
+                GLib.idle_add(self.user_status.set_text, ok_msg)
+                GLib.idle_add(self.refresh_users)
+            else:
+                err = (res.stderr or res.stdout or "").strip().replace("\n", " | ")
+                GLib.idle_add(self.user_status.set_text, f"ERR: {err[:120]}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_guest_toggle(self, *_) -> None:
+        if getpass.getuser() == "guest":
+            target = ""
+            if os.path.exists("/etc/myos_primary_user"):
+                try:
+                    target = open("/etc/myos_primary_user", encoding="utf-8").read().strip()
+                except OSError:
+                    pass
+            humans = [u["name"] for u in self._list_human_users()]
+            if target not in humans:
+                target = humans[0] if humans else ""
+            if not target:
+                self.user_status.set_text("NO HUMAN USER ACCOUNT FOUND")
+                return
+            self.on_switch_user(target)
+        else:
+            self.on_switch_user("guest")
+
+    def _on_user_pw_insert(self, editable, new_text: str, _length: int, _pos) -> None:
+        if new_text and not all(32 <= ord(c) <= 126 for c in new_text):
+            editable.stop_emission_by_name("insert-text")
+            self.user_status.set_text("ASCII CHARACTERS ONLY IN PASSWORDS (NO EMOJIS)")
+
+    def on_rename_user(self, old_name: str) -> None:
+        me = getpass.getuser()
+        is_live = old_name == me
+        dlg = Gtk.Dialog(title=f"RENAME USER: {old_name}", transient_for=self, modal=True)
+        area = dlg.get_content_area()
+        area.set_spacing(8)
+        area.set_border_width(12)
+        area.pack_start(Gtk.Label(label=f"NEW USERNAME FOR '{old_name}' (lowercase a-z, 0-9, -, _):", xalign=0), False, False, 0)
+        if is_live:
+            warn = Gtk.Label(label="Renaming active user restarts your X session cleanly into Boot Login.", xalign=0)
+            warn.get_style_context().add_class("muted")
+            area.pack_start(warn, False, False, 0)
+        ent = Gtk.Entry(text=old_name)
+        area.pack_start(ent, False, False, 0)
+        dlg.add_button("CANCEL", Gtk.ResponseType.CANCEL)
+        ok_b = dlg.add_button("RENAME USER", Gtk.ResponseType.OK)
+        ok_b.get_style_context().add_class("btn-active")
+        dlg.show_all()
+        resp = dlg.run()
+        new_name = ent.get_text().strip()
+        dlg.destroy()
+        if resp != Gtk.ResponseType.OK or not new_name or new_name == old_name:
+            return
+        if not re.match(r"^[a-z_][a-z0-9_-]{0,30}$", new_name) or new_name in ("root", "nobody", "guest"):
+            self.user_status.set_text("INVALID USERNAME (LOWERCASE A-Z, 0-9, -, _)")
+            return
+        if is_live:
+            self.user_status.set_text(f"RENAMING ACTIVE ACCOUNT {old_name} -> {new_name}...")
+            self._admin_call(["rename-user", old_name, new_name, "--live"], f"SESSION SWITCHING TO {new_name}...")
+        else:
+            self._admin_call(["rename-user", old_name, new_name], f"RENAMED: {old_name} -> {new_name}")
+
+    def on_add_user(self, *_) -> None:
+        uname = self.new_u_ent.get_text().strip()
+        pw = self.new_p_ent.get_text()
+        if not uname or not re.match(r"^[a-z_][a-z0-9_-]{0,30}$", uname) or uname in ("root", "nobody", "guest"):
+            self.user_status.set_text("INVALID USERNAME (LOWERCASE A-Z, 0-9, -, _)")
+            return
+        if not pw or not all(32 <= ord(c) <= 126 for c in pw):
+            self.user_status.set_text("ENTER ASCII PASSWORD FOR NEW USER")
+            return
+        admin = "1" if self.new_u_adm.get_active() else "0"
+        self.user_status.set_text(f"CREATING FRESH USER {uname}...")
+        def work():
+            res = subprocess.run(
+                ["pkexec", "/usr/local/bin/myos-admin", "adduser", uname, admin, "bauhaus-paper", "bottom"],
+                input=pw + "\n",
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if res.returncode == 0:
+                GLib.idle_add(self.new_u_ent.set_text, "")
+                GLib.idle_add(self.new_p_ent.set_text, "")
+                GLib.idle_add(self.user_status.set_text, f"FRESH USER CREATED: {uname}")
+                GLib.idle_add(self.refresh_users)
+            else:
+                GLib.idle_add(self.user_status.set_text, f"ERR: {(res.stderr or res.stdout).strip()[:45]}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_switch_user(self, uname: str) -> None:
+        self.user_status.set_text(f"SWITCHING TO {uname}...")
+        def work():
+            rc, out = run_cmd(["pkexec", "/usr/local/bin/myos-switch-user", uname])
+            if rc == 0:
+                subprocess.Popen(["openbox", "--exit"])
+            else:
+                GLib.idle_add(self.user_status.set_text, f"SWITCH ERR: {out[:45]}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_delete_user(self, uname: str) -> None:
+        dlg = Gtk.MessageDialog(
+            transient_for=self, modal=True,
+            message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.YES_NO,
+            text=f"DELETE USER '{uname}' AND HOME DIRECTORY?",
+        )
+        resp = dlg.run()
+        dlg.destroy()
+        if resp == Gtk.ResponseType.YES:
+            self._admin_call(["deluser", uname], f"DELETED USER: {uname}")
+
+    def on_toggle_boot_auth(self, *_) -> None:
+        os.makedirs(CFG_DIR, exist_ok=True)
+        boot_path = os.path.join(CFG_DIR, "boot_auth")
+        cur_on = not (os.path.exists(boot_path) and open(boot_path, encoding="utf-8").read().strip() == "off")
+        new_on = not cur_on
+        with open(boot_path, "w", encoding="utf-8") as f:
+            f.write("on\n" if new_on else "off\n")
+        self.boot_btn.set_label(f"BOOT LOGIN SCREEN: {'ON' if new_on else 'OFF'}")
+        ctx = self.boot_btn.get_style_context()
+        ctx.add_class("btn-active") if new_on else ctx.remove_class("btn-active")
+
+    def _on_pw_insert_text(self, editable, new_text: str, _length: int, _pos) -> None:
+        if new_text and not all(32 <= ord(c) <= 126 for c in new_text):
+            editable.stop_emission_by_name("insert-text")
+            self.pw_status.set_text("ASCII CHARACTERS ONLY (NO EMOJIS)")
+
+    def on_change_password(self, *_) -> None:
+        cur, new, cnf = self.pw_cur.get_text(), self.pw_new.get_text(), self.pw_cnf.get_text()
+        if not new or new != cnf:
+            self.pw_status.set_text("NEW PASSWORDS DO NOT MATCH")
+            return
+        if not all(32 <= ord(c) <= 126 for c in new):
+            self.pw_status.set_text("ASCII CHARACTERS ONLY (NO EMOJIS)")
+            return
+        self.pw_status.set_text("UPDATING PASSWORD...")
+        uname = getpass.getuser()
+
+        def work():
+            ok = self.lock_mod.verify_pam_password(uname, cur)
+            if not ok:
+                GLib.idle_add(self.pw_status.set_text, "CURRENT PASSWORD INCORRECT")
+                return
+            res = subprocess.run(
+                ["pkexec", "/usr/local/bin/myos-admin", "passwd", uname],
+                input=new + "\n", text=True, capture_output=True, check=False,
+            )
+            if res.returncode == 0:
+                os.makedirs(CFG_DIR, exist_ok=True)
+                open(os.path.join(CFG_DIR, ".pw_changed"), "w", encoding="utf-8").write("1\n")
+                GLib.idle_add(self._clear_pw_fields, "PASSWORD UPDATED")
+            else:
+                GLib.idle_add(self.pw_status.set_text, f"ERROR: {(res.stderr or res.stdout).strip()[:30]}")
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _clear_pw_fields(self, msg: str) -> None:
+        self.pw_cur.set_text("")
+        self.pw_new.set_text("")
+        self.pw_cnf.set_text("")
+        self.pw_status.set_text(msg)
+
+    # ------------------------------------------------------------------
+    # PAGE 4: APPS & DEFAULT APPS
+    # ------------------------------------------------------------------
+    def _discover_apps(self) -> list[dict]:
+        dirs = ["/usr/share/applications", os.path.join(HOME, ".local", "share", "applications")]
+        hide_ids = {
+            "myos-lock.desktop", "myos-launcher.desktop", "myos-search.desktop",
+            "myos-power.desktop", "myos-welcome.desktop", "pcmanfm-desktop-pref.desktop",
+            "xfce4-terminal-settings.desktop", "org.xfce.mousepad-settings.desktop",
+            "tint2conf.desktop", "rofi-theme-selector.desktop",
+        }
+        seen = set()
+        apps = []
+        for d in dirs:
+            if not os.path.isdir(d):
+                continue
+            for p in sorted(glob.glob(os.path.join(d, "*.desktop"))):
+                bn = os.path.basename(p)
+                if bn in seen or bn in hide_ids:
+                    continue
+                seen.add(bn)
+                name = exec_cmd = cats = mimes = local_pkg = shared_bin = ""
+                in_main = False
+                is_hidden = False
+                try:
+                    for line in open(p, encoding="utf-8", errors="ignore"):
+                        s = line.strip()
+                        if s.startswith("["):
+                            in_main = s == "[Desktop Entry]"
+                            continue
+                        if not in_main:
+                            continue
+                        if s == "Hidden=true":
+                            is_hidden = True
+                        elif s.startswith("Type=") and s.split("=", 1)[1].strip() != "Application":
+                            is_hidden = True
+                        elif s.startswith("Name=") and not name:
+                            name = s.split("=", 1)[1].strip()
+                        elif s.startswith("Exec=") and not exec_cmd:
+                            exec_cmd = s.split("=", 1)[1].strip()
+                        elif s.startswith("Categories=") and not cats:
+                            cats = s.split("=", 1)[1].strip()
+                        elif s.startswith("MimeType=") and not mimes:
+                            mimes = s.split("=", 1)[1].strip()
+                        elif s.startswith("X-MyOS-LocalPkg=") and not local_pkg:
+                            local_pkg = s.split("=", 1)[1].strip()
+                        elif s.startswith("X-MyOS-SharedBin=") and not shared_bin:
+                            shared_bin = s.split("=", 1)[1].strip()
+                except OSError:
+                    continue
+                if is_hidden or not name or not exec_cmd:
+                    continue
+                try:
+                    toks = [t for t in shlex.split(exec_cmd) if not t.startswith("%")]
+                except Exception:
+                    toks = exec_cmd.split()
+                if not toks:
+                    continue
+                bin_base = os.path.basename(toks[0])
+                apps.append({
+                    "id": bn,
+                    "path": p,
+                    "name": name,
+                    "exec": " ".join(toks),
+                    "bin": bin_base,
+                    "cats": cats,
+                    "mimes": mimes,
+                    "local_pkg": local_pkg,
+                    "shared_bin": shared_bin,
+                })
+        return sorted(apps, key=lambda a: a["name"].lower())
+
+    def _snapshot_procs(self) -> list[tuple[int, str, str, int]]:
+        procs = []
+        my_pid = os.getpid()
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid == my_pid:
+                continue
+            try:
+                comm = open(f"/proc/{entry}/comm", encoding="utf-8", errors="ignore").read().strip()
+                cmd = open(f"/proc/{entry}/cmdline", "rb").read().replace(b"\x00", b" ").decode("utf-8", "ignore")
+                rss_kb = 0
+                for line in open(f"/proc/{entry}/status", encoding="utf-8", errors="ignore"):
+                    if line.startswith("VmRSS:"):
+                        rss_kb = int(line.split()[1])
+                        break
+                procs.append((pid, comm, cmd, rss_kb))
+            except Exception:
+                continue
+        return procs
+
+    def _match_procs(self, procs: list[tuple[int, str, str, int]], bin_name: str, desktop_id: str) -> tuple[list[int], int]:
+        targets = {bin_name}
+        if bin_name == "myos-browser" or desktop_id == "myos-browser.desktop":
+            targets.update({"chromium", "chromium-browser", "chrome"})
+        elif bin_name == "myos-terminal":
+            targets.add("xfce4-terminal")
+        pids = []
+        rss_kb = 0
+        for pid, comm, cmd, prss in procs:
+            if comm in targets or any(re.search(rf"(?:^|/|\s){re.escape(t)}(?:\s|$)", cmd) for t in targets):
+                pids.append(pid)
+                rss_kb += prss
+        return pids, rss_kb
+
+    def _app_pids_rss(self, bin_name: str, desktop_id: str) -> tuple[list[int], int]:
+        return self._match_procs(self._snapshot_procs(), bin_name, desktop_id)
+
+    def _fast_xdg_default(self, mime: str) -> str:
+        for path in (
+            os.path.join(HOME, ".config", "mimeapps.list"),
+            "/usr/share/applications/mimeinfo.cache",
+        ):
+            if not os.path.isfile(path):
+                continue
+            try:
+                for line in open(path, encoding="utf-8", errors="ignore"):
+                    if line.startswith(f"{mime}="):
+                        val = line.split("=", 1)[1].strip().split(";")[0]
+                        if val:
+                            return val
+            except OSError:
+                pass
+        return ""
+
+    def _app_slugs(self, app: dict) -> list[str]:
+        b = app["bin"].lower().removesuffix(".sh")
+        did = app["id"].removesuffix(".desktop").lower()
+        slugs = []
+        for s in (b, did, did.split(".")[-1]):
+            if s and s not in slugs:
+                slugs.append(s)
+        if b in ("myos-browser", "chromium", "chromium-browser"):
+            for extra in ("chromium", "chromium-browser"):
+                if extra not in slugs:
+                    slugs.append(extra)
+        if "mousepad" in did or b == "mousepad":
+            slugs.append("Mousepad")
+        return slugs
+
+    def _cache_size_kb(self, app: dict) -> int:
+        total = 0
+        seen_paths = set()
+        for sl in self._app_slugs(app):
+            cdir = os.path.join(HOME, ".cache", sl)
+            if os.path.isdir(cdir) and cdir not in seen_paths:
+                seen_paths.add(cdir)
+                for dp, _dns, fns in os.walk(cdir):
+                    for fn in fns:
+                        try:
+                            total += os.path.getsize(os.path.join(dp, fn))
+                        except OSError:
+                            pass
+        return total // 1024
+
+    def _build_pkg_map(self, apps: list[dict]) -> dict[str, str]:
+        protected = {
+            "apt", "base-files", "bash", "coreutils", "dunst", "feh", "openbox", "pcmanfm",
+            "picom", "rofi", "tint2", "xfce4-terminal", "network-manager-gnome", "sudo",
+        }
+        paths = [a["path"] for a in apps if a["path"].startswith("/usr/share/applications/")]
+        by_path: dict[str, str] = {}
+        if paths:
+            rc, out = run_cmd(["dpkg", "-S"] + paths)
+            if out:
+                for line in out.splitlines():
+                    if ":" in line:
+                        pkg, fp = line.split(":", 1)
+                        pkg = pkg.split(",", 1)[0].split(":", 1)[0].strip()
+                        by_path[fp.strip()] = pkg
+        res: dict[str, str] = {}
+        for a in apps:
+            did = a["id"]
+            if did == "myos-chromium.desktop" or a["bin"] in ("myos-browser", "chromium"):
+                pkg = "chromium" if shutil.which("chromium") else ""
+            else:
+                pkg = by_path.get(a["path"], "")
+            if pkg and pkg not in protected and not pkg.startswith(("linux-", "firmware-", "xserver-", "lib")):
+                res[did] = pkg
+        return res
+
+    def build_apps_page(self) -> Gtk.Widget:
+        sc_page = Gtk.ScrolledWindow()
+        sc_page.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.get_style_context().add_class("page-pad")
+        sc_page.add(box)
+
+        hst = Gtk.Label(label="STARTUP APPLICATIONS (RUN ON LOGIN)")
+        hst.get_style_context().add_class("sec-hdr")
+        hst.set_xalign(0)
+        box.pack_start(hst, False, False, 0)
+
+        st_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        st_card.get_style_context().add_class("card")
+        self._apps_loaded = False
+        self._pkg_loading = False
+        self._app_entries = []
+        self._pkg_map = {}
+
+        st_add_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.startup_picker = PopoverPicker(searchable=True, width=250, height=180)
+        st_add_btn = Gtk.Button(label="+ ADD STARTUP")
+        st_add_btn.get_style_context().add_class("btn-active")
+        st_add_btn.connect("clicked", self.on_add_startup_app)
+        st_add_row.pack_start(self.startup_picker, True, True, 0)
+        st_add_row.pack_start(st_add_btn, False, False, 0)
+        st_card.pack_start(st_add_row, False, False, 0)
+
+        self.startup_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        st_card.pack_start(self.startup_box, False, False, 0)
+        box.pack_start(st_card, False, False, 0)
+
+        h1 = Gtk.Label(label="DEFAULT APPLICATIONS")
+        h1.get_style_context().add_class("sec-hdr")
+        h1.set_xalign(0)
+        box.pack_start(h1, False, False, 0)
+
+        def_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        def_card.get_style_context().add_class("card")
+        self.def_pickers = {}
+
+        roles = [
+            ("WEB", "WEB BROWSER", ["x-scheme-handler/http", "x-scheme-handler/https", "text/html"], ("WebBrowser", "browser", "chromium", "firefox")),
+            ("FILES", "FILE MANAGER", ["inode/directory"], ("FileManager", "pcmanfm", "thunar", "nautilus")),
+            ("EDIT", "TEXT EDITOR", ["text/plain"], ("TextEditor", "mousepad", "xed", "geany", "code")),
+            ("IMAGE", "IMAGE VIEWER", ["image/png", "image/jpeg"], ("Graphics", "Viewer", "viewnior", "ristretto", "eog")),
+            ("TERM", "TERMINAL", [], ("TerminalEmulator", "terminal", "alacritty", "kitty", "xterm")),
+        ]
+
+        for rkey, rlabel, mimes, hints in roles:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            lbl = Gtk.Label(label=rlabel)
+            lbl.set_width_chars(13)
+            lbl.set_xalign(0)
+            picker = PopoverPicker(searchable=True, width=250, height=180)
+            row.pack_start(lbl, False, False, 0)
+            row.pack_start(picker, True, True, 0)
+            def_card.pack_start(row, False, False, 0)
+            self.def_pickers[rkey] = (picker, mimes)
+
+        d_act = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        save_def = Gtk.Button(label="SAVE DEFAULT APPS")
+        save_def.get_style_context().add_class("btn-active")
+        save_def.connect("clicked", self.on_save_defaults)
+        self.def_status = Gtk.Label(label="")
+        self.def_status.get_style_context().add_class("muted")
+        self.def_status.set_xalign(0)
+        d_act.pack_start(save_def, False, False, 0)
+        d_act.pack_start(self.def_status, True, True, 0)
+        def_card.pack_start(d_act, False, False, 0)
+        box.pack_start(def_card, False, False, 0)
+
+        h2 = Gtk.Label(label="INSTALLED APPS (STOP, CACHE, RESET & DESKTOP)")
+        h2.get_style_context().add_class("sec-hdr")
+        h2.set_xalign(0)
+        box.pack_start(h2, False, False, 2)
+
+        flt_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.app_filter = Gtk.Entry(placeholder_text="FILTER INSTALLED APPS...")
+        self.app_filter.connect("changed", lambda *_: self.refresh_apps_list())
+        add_exe_b = Gtk.Button(label="+ ADD ./APP")
+        add_exe_b.get_style_context().add_class("btn-active")
+        add_exe_b.connect("clicked", self.on_add_custom_exe)
+        rf_apps = Gtk.Button(label="REFRESH")
+        rf_apps.connect("clicked", lambda *_: self.refresh_apps_list(rescan=True))
+        self.app_status = Gtk.Label(label="")
+        self.app_status.get_style_context().add_class("muted")
+        self.app_status.set_xalign(0)
+        flt_row.pack_start(self.app_filter, True, True, 0)
+        flt_row.pack_start(add_exe_b, False, False, 0)
+        flt_row.pack_start(rf_apps, False, False, 0)
+        box.pack_start(flt_row, False, False, 0)
+        box.pack_start(self.app_status, False, False, 0)
+
+        self.apps_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        box.pack_start(self.apps_box, False, False, 0)
+        return sc_page
+
+    def on_save_defaults(self, *_) -> None:
+        for rkey, (picker, mimes) in self.def_pickers.items():
+            val = picker.get_active_id()
+            if not val:
+                continue
+            if rkey == "TERM":
+                os.makedirs(CFG_DIR, exist_ok=True)
+                with open(os.path.join(CFG_DIR, "default_terminal"), "w", encoding="utf-8") as f:
+                    f.write(val + "\n")
+            else:
+                for m in mimes:
+                    run_cmd(["xdg-mime", "default", val, m])
+        self.def_status.set_text("DEFAULT APPS SAVED")
+
+    def _has_app_reset_data(self, app: dict) -> bool:
+        protected = {"", "myos", "openbox", "tint2", "dunst", "rofi", "picom", "pcmanfm", "gtk-3.0", "gtk-4.0", "dconf", "xfce4", "autostart"}
+        for sl in self._app_slugs(app):
+            if sl.lower() in protected:
+                continue
+            for base in (os.path.join(HOME, ".config"), os.path.join(HOME, ".local", "share")):
+                if os.path.isdir(os.path.join(base, sl)):
+                    return True
+        return False
+
+    def refresh_startup_list(self) -> None:
+        for ch in self.startup_box.get_children():
+            self.startup_box.remove(ch)
+        items = self.start_mod.load_startup()
+        if not items:
+            lbl = Gtk.Label(label="NO AUTO-START APPS ENABLED (CLEAN BOOT)", xalign=0)
+            lbl.get_style_context().add_class("muted")
+            self.startup_box.pack_start(lbl, False, False, 0)
+            self.startup_box.show_all()
+            return
+        for idx, item in enumerate(items):
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            nm = Gtk.Label(label=f"{item.get('name', 'App')}  ({item.get('exec', '')[:32]})", xalign=0)
+            nm.get_style_context().add_class("mono-val")
+            en = bool(item.get("enabled", True))
+            tog = Gtk.Button(label="ON" if en else "OFF")
+            if en:
+                tog.get_style_context().add_class("btn-active")
+            tog.connect("clicked", lambda _b, i=idx: self.on_toggle_startup_item(i))
+            rm = Gtk.Button(label="REMOVE")
+            rm.get_style_context().add_class("btn-danger")
+            rm.connect("clicked", lambda _b, i=idx: self.on_remove_startup_item(i))
+            row.pack_start(nm, True, True, 0)
+            row.pack_end(rm, False, False, 0)
+            row.pack_end(tog, False, False, 0)
+            self.startup_box.pack_start(row, False, False, 0)
+        self.startup_box.show_all()
+
+    def on_add_startup_app(self, *_) -> None:
+        aid = self.startup_picker.get_active_id()
+        app = next((a for a in self._app_entries if a["id"] == aid), None)
+        if not app:
+            return
+        items = self.start_mod.load_startup()
+        for it in items:
+            if it.get("desktop") == app["id"]:
+                it["enabled"] = True
+                self.start_mod.save_startup(items)
+                self.refresh_startup_list()
+                return
+        items.append({"desktop": app["id"], "name": app["name"], "exec": app["exec"], "enabled": True})
+        self.start_mod.save_startup(items)
+        self.app_status.set_text(f"ADDED TO STARTUP: {app['name']}")
+        self.refresh_startup_list()
+
+    def on_toggle_startup_item(self, idx: int) -> None:
+        items = self.start_mod.load_startup()
+        if 0 <= idx < len(items):
+            items[idx]["enabled"] = not bool(items[idx].get("enabled", True))
+            self.start_mod.save_startup(items)
+            self.refresh_startup_list()
+
+    def on_remove_startup_item(self, idx: int) -> None:
+        items = self.start_mod.load_startup()
+        if 0 <= idx < len(items):
+            items.pop(idx)
+            self.start_mod.save_startup(items)
+            self.refresh_startup_list()
+
+    def _load_pkg_map_async(self) -> None:
+        if self._pkg_loading:
+            return
+        self._pkg_loading = True
+        apps_snap = list(self._app_entries)
+        def work():
+            pmap = self._build_pkg_map(apps_snap)
+            def apply_ui():
+                self._pkg_map = pmap
+                self._pkg_loading = False
+                if self.stack.get_visible_child_name() == "apps":
+                    self.refresh_apps_list(rescan=False)
+                return False
+            GLib.idle_add(apply_ui)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _populate_apps_pickers(self) -> None:
+        roles = [
+            ("WEB", ["x-scheme-handler/http", "x-scheme-handler/https", "text/html"], ("WebBrowser", "browser", "chromium", "firefox")),
+            ("FILES", ["inode/directory"], ("FileManager", "pcmanfm", "thunar", "nautilus")),
+            ("EDIT", ["text/plain"], ("TextEditor", "mousepad", "xed", "geany", "code")),
+            ("IMAGE", ["image/png", "image/jpeg"], ("Graphics", "Viewer", "viewnior", "ristretto", "eog")),
+            ("TERM", [], ("TerminalEmulator", "terminal", "alacritty", "kitty", "xterm")),
+        ]
+        cur_term = "xfce4-terminal"
+        dt_path = os.path.join(CFG_DIR, "default_terminal")
+        if os.path.exists(dt_path):
+            cur_term = open(dt_path, encoding="utf-8").read().strip() or "xfce4-terminal"
+        self.startup_picker.remove_all()
+        for a in self._app_entries:
+            self.startup_picker.append(a["id"], f"{a['name']} ({a['id']})")
+        if self._app_entries:
+            self.startup_picker.set_active(0)
+        for rkey, mimes, hints in roles:
+            pair = self.def_pickers.get(rkey)
+            if not pair:
+                continue
+            picker, _ = pair
+            picker.remove_all()
+            cands = [a for a in self._app_entries if any(h.lower() in (a["cats"] + " " + a["mimes"] + " " + a["id"] + " " + a["bin"]).lower() for h in hints)]
+            if not cands:
+                cands = self._app_entries
+            cur_def = self._fast_xdg_default(mimes[0]) if mimes else ""
+            sel_idx = 0
+            for idx, a in enumerate(cands):
+                val = a["bin"] if rkey == "TERM" else a["id"]
+                picker.append(val, f"{a['name']} ({a['id']})")
+                if (rkey == "TERM" and a["bin"] == cur_term) or (rkey != "TERM" and a["id"] == cur_def):
+                    sel_idx = idx
+            if cands:
+                picker.set_active(sel_idx)
+
+    def refresh_apps_list(self, rescan: bool = False) -> None:
+        if rescan or not self._apps_loaded:
+            self._apps_loaded = True
+            self._app_entries = self._discover_apps()
+            self._populate_apps_pickers()
+            self._load_pkg_map_async()
+        self.refresh_startup_list()
+        q = self.app_filter.get_text().strip().lower() if hasattr(self, "app_filter") else ""
+        for ch in self.apps_box.get_children():
+            self.apps_box.remove(ch)
+        procs = self._snapshot_procs()
+        desk_dir = os.path.join(HOME, "Desktop")
+        for app in self._app_entries:
+            if q and q not in f"{app['name']} {app['id']} {app['bin']}".lower():
+                continue
+            pids, rss_kb = self._match_procs(procs, app["bin"], app["id"])
+            ckb = self._cache_size_kb(app)
+            has_reset = self._has_app_reset_data(app)
+            pkg_name = self._pkg_map.get(app["id"], "")
+            on_desk = os.path.isfile(os.path.join(desk_dir, app["id"]))
+
+            parts_meta = []
+            if pids:
+                parts_meta.append(f"RUNNING ({len(pids)} | {rss_kb // 1024} MB)")
+            if ckb > 0:
+                c_txt = f"{ckb / 1024:.1f} MB" if ckb >= 1024 else f"{ckb} KB"
+                parts_meta.append(f"CACHE: {c_txt}")
+            if pkg_name:
+                parts_meta.append(f"PKG: {pkg_name}")
+            meta_s = f"   —   {'  |  '.join(parts_meta)}" if parts_meta else ""
+
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            card.get_style_context().add_class("card")
+            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            nlbl = Gtk.Label(label=f"{app['name']}{meta_s}", xalign=0)
+            nlbl.get_style_context().add_class("mono-val")
+            top.pack_start(nlbl, True, True, 0)
+            card.pack_start(top, False, False, 0)
+
+            acts = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            dsk_b = Gtk.Button(label="REMOVE DESKTOP" if on_desk else "+ DESKTOP")
+            dsk_b.connect("clicked", lambda _b, a=app: self.on_toggle_desktop_shortcut(a))
+            acts.pack_start(dsk_b, False, False, 0)
+
+            # Only render operational controls that apply to this app
+            if app.get("local_pkg") or app.get("shared_bin") or (app["id"].startswith("myos-custom-") and app["path"].startswith(os.path.join(HOME, ".local", "share", "applications"))):
+                rm_c = Gtk.Button(label="REMOVE ENTRY")
+                rm_c.get_style_context().add_class("btn-danger")
+                rm_c.connect("clicked", lambda _b, a=app: self.on_remove_custom_app(a))
+                acts.pack_end(rm_c, False, False, 0)
+            if pkg_name:
+                uni_b = Gtk.Button(label="UNINSTALL")
+                uni_b.get_style_context().add_class("btn-danger")
+                uni_b.connect("clicked", lambda _b, a=app, p=pkg_name: self.on_uninstall_app(a, p))
+                acts.pack_end(uni_b, False, False, 0)
+            if pids:
+                stp_b = Gtk.Button(label="FORCE STOP")
+                stp_b.get_style_context().add_class("btn-danger")
+                stp_b.connect("clicked", lambda _b, a=app: self.on_force_stop_app(a))
+                acts.pack_end(stp_b, False, False, 0)
+            if has_reset:
+                rst_b = Gtk.Button(label="RESET APP")
+                rst_b.get_style_context().add_class("btn-danger")
+                rst_b.connect("clicked", lambda _b, a=app: self.on_reset_app(a))
+                acts.pack_end(rst_b, False, False, 0)
+            if ckb > 0:
+                clr_b = Gtk.Button(label="CLR CACHE")
+                clr_b.connect("clicked", lambda _b, a=app: self.on_clear_app_cache(a))
+                acts.pack_end(clr_b, False, False, 0)
+
+            card.pack_start(acts, False, False, 0)
+            self.apps_box.pack_start(card, False, False, 0)
+        self.apps_box.show_all()
+
+    def on_add_custom_exe(self, *_) -> None:
+        def work():
+            subprocess.run(["myos-app-add"], check=False)
+            GLib.idle_add(self.refresh_apps_list, True)
+            GLib.idle_add(self.app_status.set_text, "RESCANNED APPLICATIONS LIST")
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_remove_custom_app(self, app: dict) -> None:
+        try:
+            if app.get("shared_bin"):
+                rc, out = run_cmd(["pkexec", "/usr/local/bin/myos-admin", "remove-custom-app", app["id"]])
+                if rc != 0:
+                    self.app_status.set_text(f"REMOVE ERR: {out[:45]}")
+                    return
+            else:
+                if os.path.isfile(app["path"]):
+                    os.remove(app["path"])
+                lpkg = app.get("local_pkg", "")
+                if lpkg:
+                    shutil.rmtree(os.path.join(HOME, ".local", "myos-apps", lpkg), ignore_errors=True)
+                    run_cmd(["update-desktop-database", os.path.join(HOME, ".local", "share", "applications")])
+            dsk = os.path.join(HOME, "Desktop", app["id"])
+            if os.path.isfile(dsk):
+                os.remove(dsk)
+            run_cmd(["update-desktop-database", os.path.join(HOME, ".local", "share", "applications")])
+            run_cmd(["myos-style", "sync"])
+            self.app_status.set_text(f"REMOVED APP ENTRY: {app['name']}")
+            self.refresh_apps_list(rescan=True)
+        except OSError as exc:
+            self.app_status.set_text(f"REMOVE ERR: {str(exc)[:45]}")
+
+    def on_uninstall_app(self, app: dict, pkg_name: str) -> None:
+        subprocess.Popen(["myos-sound", "interrupt"])
+        dlg = Gtk.MessageDialog(
+            transient_for=self, modal=True,
+            message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.YES_NO,
+            text=f"UNINSTALL '{app['name']}' (PACKAGE: {pkg_name})?",
+        )
+        dlg.format_secondary_text("This removes the application package from the system.")
+        resp = dlg.run()
+        dlg.destroy()
+        if resp != Gtk.ResponseType.YES:
+            return
+        self.app_status.set_text(f"UNINSTALLING {pkg_name}...")
+        def work():
+            pids, _ = self._app_pids_rss(app["bin"], app["id"])
+            for pid in pids:
+                try:
+                    os.kill(pid, 15)
+                except OSError:
+                    pass
+            rc, out = run_cmd(["pkexec", "/usr/local/bin/myos-admin", "uninstall-pkg", pkg_name])
+            if rc == 0:
+                GLib.idle_add(self.app_status.set_text, f"UNINSTALLED: {app['name']}")
+                GLib.idle_add(self.refresh_apps_list, True)
+            else:
+                GLib.idle_add(self.app_status.set_text, f"UNINSTALL ERR: {out[:45]}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_toggle_desktop_shortcut(self, app: dict) -> None:
+        desk = os.path.join(HOME, "Desktop")
+        dst = os.path.join(desk, app["id"])
+        if os.path.isfile(dst):
+            os.remove(dst)
+            run_cmd(["myos-style", "sync"])
+            self.app_status.set_text(f"REMOVED FROM DESKTOP: {app['name']}")
+            self.refresh_apps_list()
+            return
+        os.makedirs(desk, exist_ok=True)
+        txt = open(app["path"], encoding="utf-8", errors="ignore").read()
+        lines = [l for l in txt.splitlines() if not l.startswith("NoDisplay=") and not l.startswith("Hidden=")]
+        lines.append("X-XFCE-Trusted=true")
+        with open(dst, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines) + "\n")
+        os.chmod(dst, 0o755)
+        os.makedirs(CFG_DIR, exist_ok=True)
+        with open(os.path.join(CFG_DIR, "desktop_icons"), "w", encoding="utf-8") as f:
+            f.write("on\n")
+        if hasattr(self, "di_btn"):
+            self.di_btn.set_label("DESKTOP ICONS: ON")
+            self.di_btn.get_style_context().add_class("btn-active")
+        run_cmd(["myos-style", "sync"])
+        self.app_status.set_text(f"ADDED TO DESKTOP: {app['name']}")
+        self.refresh_apps_list()
+
+    def on_force_stop_app(self, app: dict) -> None:
+        pids, _ = self._app_pids_rss(app["bin"], app["id"])
+        for pid in pids:
+            try:
+                os.kill(pid, 15)
+            except OSError:
+                pass
+        GLib.timeout_add(300, lambda: (self._kill_remaining(app), self.refresh_apps_list(), False)[2])
+        self.app_status.set_text(f"STOPPED: {app['name']}")
+
+    def _kill_remaining(self, app: dict) -> None:
+        pids, _ = self._app_pids_rss(app["bin"], app["id"])
+        for pid in pids:
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+
+    def _clear_dirs_for_app(self, app: dict, include_data: bool = False) -> None:
+        protected = {"", "myos", "openbox", "tint2", "dunst", "rofi", "picom", "pcmanfm", "gtk-3.0", "gtk-4.0", "dconf", "xfce4", "autostart"}
+        roots = [os.path.join(HOME, ".cache")]
+        if include_data:
+            roots.extend([os.path.join(HOME, ".config"), os.path.join(HOME, ".local", "share")])
+        for sl in self._app_slugs(app):
+            for base in roots:
+                if base != os.path.join(HOME, ".cache") and sl.lower() in protected:
+                    continue
+                target = os.path.join(base, sl)
+                if os.path.isdir(target):
+                    shutil.rmtree(target, ignore_errors=True)
+
+    def on_clear_app_cache(self, app: dict) -> None:
+        self._clear_dirs_for_app(app, include_data=False)
+        self.app_status.set_text(f"CACHE CLEARED: {app['name']}")
+        self.refresh_apps_list()
+
+    def on_reset_app(self, app: dict) -> None:
+        subprocess.Popen(["myos-sound", "interrupt"])
+        dlg = Gtk.MessageDialog(
+            transient_for=self, modal=True,
+            message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.YES_NO,
+            text=f"STOP '{app['name']}' AND RESET ITS CACHE & CONFIG?",
+        )
+        resp = dlg.run()
+        dlg.destroy()
+        if resp != Gtk.ResponseType.YES:
+            return
+        pids, _ = self._app_pids_rss(app["bin"], app["id"])
+        for pid in pids:
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+        self._clear_dirs_for_app(app, include_data=True)
+        self.app_status.set_text(f"APP RESET COMPLETE: {app['name']}")
+        self.refresh_apps_list()
+
+    # ------------------------------------------------------------------
+    # PAGE 6: PRIVACY, PERMISSIONS & ACCESSIBILITY
+    # ------------------------------------------------------------------
+    def _load_access_cfg(self) -> dict:
+        cfg = {"text_scale": "100", "cursor_size": 24, "high_contrast": False, "key_repeat": "fast", "prev_style": self.cur_style}
+        p = os.path.join(CFG_DIR, "access.json")
+        if os.path.exists(p):
+            try:
+                cfg.update(json.load(open(p, encoding="utf-8")))
+            except Exception:
+                pass
+        return cfg
+
+    def _save_access_cfg(self, cfg: dict) -> None:
+        os.makedirs(CFG_DIR, exist_ok=True)
+        with open(os.path.join(CFG_DIR, "access.json"), "w", encoding="utf-8", newline="\n") as f:
+            json.dump(cfg, f, indent=2)
+        run_cmd(["myos-style", "sync"])
+
+    def build_privacy_page(self) -> Gtk.Widget:
+        sc_page = Gtk.ScrolledWindow()
+        sc_page.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.get_style_context().add_class("page-pad")
+        sc_page.add(box)
+
+        ha = Gtk.Label(label="ACCESSIBILITY (SCALE, CURSOR, CONTRAST & KEYBOARD)")
+        ha.get_style_context().add_class("sec-hdr")
+        ha.set_xalign(0)
+        box.pack_start(ha, False, False, 0)
+
+        a_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        a_card.get_style_context().add_class("card")
+        acc = self._load_access_cfg()
+
+        sc_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        lbl = Gtk.Label(label="TEXT SCALE")
+        lbl.set_width_chars(12)
+        lbl.set_xalign(0)
+        sc_pick = PopoverPicker(searchable=False, width=220, height=120, on_change=lambda val: self._set_acc_val("text_scale", val))
+        sc_opts = [("100", "100% (NORMAL)"), ("125", "125% (LARGE)"), ("150", "150% (EXTRA LARGE)")]
+        sc_i = next((i for i, (k, _) in enumerate(sc_opts) if k == str(acc.get("text_scale", "100"))), 0)
+        for k, v in sc_opts:
+            sc_pick.append(k, v)
+        sc_pick.set_active(sc_i)
+        sc_row.pack_start(lbl, False, False, 0)
+        sc_row.pack_start(sc_pick, True, True, 0)
+        a_card.pack_start(sc_row, False, False, 0)
+
+        cur_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        lbl_c = Gtk.Label(label="CURSOR SIZE")
+        lbl_c.set_width_chars(12)
+        lbl_c.set_xalign(0)
+        cur_pick = PopoverPicker(searchable=False, width=220, height=120, on_change=lambda val: self._set_acc_val("cursor_size", int(val)))
+        cur_opts = [("24", "24 PX (DEFAULT)"), ("36", "36 PX (LARGE)"), ("48", "48 PX (EXTRA LARGE)")]
+        cur_i = next((i for i, (k, _) in enumerate(cur_opts) if int(k) == int(acc.get("cursor_size", 24))), 0)
+        for k, v in cur_opts:
+            cur_pick.append(k, v)
+        cur_pick.set_active(cur_i)
+        cur_row.pack_start(lbl_c, False, False, 0)
+        cur_row.pack_start(cur_pick, True, True, 0)
+        a_card.pack_start(cur_row, False, False, 0)
+
+        rep_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        lbl_r = Gtk.Label(label="KEY REPEAT")
+        lbl_r.set_width_chars(12)
+        lbl_r.set_xalign(0)
+        rep_pick = PopoverPicker(searchable=False, width=220, height=120, on_change=lambda val: self._set_acc_val("key_repeat", val))
+        rep_opts = [("slow", "SLOW"), ("normal", "NORMAL"), ("fast", "FAST")]
+        rep_i = next((i for i, (k, _) in enumerate(rep_opts) if k == str(acc.get("key_repeat", "fast"))), 2)
+        for k, v in rep_opts:
+            rep_pick.append(k, v)
+        rep_pick.set_active(rep_i)
+        rep_row.pack_start(lbl_r, False, False, 0)
+        rep_row.pack_start(rep_pick, True, True, 0)
+        a_card.pack_start(rep_row, False, False, 0)
+
+        self.hc_btn = Gtk.Button(label=f"HIGH CONTRAST: {'ON' if acc.get('high_contrast') else 'OFF'}")
+        if acc.get("high_contrast"):
+            self.hc_btn.get_style_context().add_class("btn-active")
+        self.hc_btn.connect("clicked", self.on_toggle_high_contrast)
+        a_card.pack_start(self.hc_btn, False, False, 0)
+
+        snd_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        snd_on = not (os.path.exists(os.path.join(CFG_DIR, "sounds")) and open(os.path.join(CFG_DIR, "sounds"), encoding="utf-8").read().strip() == "off")
+        self.snd_btn = Gtk.Button(label=f"SOUNDS: {'ON' if snd_on else 'OFF'}")
+        if snd_on:
+            self.snd_btn.get_style_context().add_class("btn-active")
+        self.snd_btn.connect("clicked", self.on_toggle_sounds)
+        snd_row.pack_start(self.snd_btn, True, True, 0)
+        for ev_lbl, ev_name in [("NOTIF", "notif"), ("ERR", "error"), ("ALERT", "interrupt"), ("UNLOCK", "unlocked")]:
+            pb = Gtk.Button(label=ev_lbl)
+            pb.connect("clicked", lambda _b, ev=ev_name: subprocess.Popen(["myos-sound", ev]))
+            snd_row.pack_start(pb, False, False, 0)
+        a_card.pack_start(snd_row, False, False, 0)
+        box.pack_start(a_card, False, False, 0)
+
+        hp = Gtk.Label(label="PRIVACY & DEVICE PERMISSIONS")
+        hp.get_style_context().add_class("sec-hdr")
+        hp.set_xalign(0)
+        box.pack_start(hp, False, False, 2)
+
+        p_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        p_card.get_style_context().add_class("card")
+        row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.cam_btn = Gtk.Button(label="CAMERA: --")
+        self.cam_btn.connect("clicked", self.on_toggle_camera)
+        self.mic_btn = Gtk.Button(label="MIC INPUT: --")
+        self.mic_btn.connect("clicked", self.on_toggle_mic)
+        row1.pack_start(self.cam_btn, True, True, 0)
+        row1.pack_start(self.mic_btn, True, True, 0)
+        p_card.pack_start(row1, False, False, 0)
+
+        row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.clip_btn = Gtk.Button(label="CLIPBOARD LOG: ON")
+        self.clip_btn.connect("clicked", self.on_toggle_clip)
+        clr_clip = Gtk.Button(label="CLEAR CLIPBOARD")
+        clr_clip.connect("clicked", self.on_clear_clipboard)
+        clr_rec = Gtk.Button(label="CLEAR RECENT & TRASH")
+        clr_rec.get_style_context().add_class("btn-danger")
+        clr_rec.connect("clicked", self.on_clear_recent_trash)
+        opn_tr = Gtk.Button(label="OPEN TRASH / RESTORE")
+        opn_tr.connect("clicked", lambda *_: subprocess.Popen(["myos-trash"], start_new_session=True))
+        row2.pack_start(self.clip_btn, True, True, 0)
+        row2.pack_start(clr_clip, False, False, 0)
+        row2.pack_start(opn_tr, False, False, 0)
+        row2.pack_start(clr_rec, False, False, 0)
+        p_card.pack_start(row2, False, False, 0)
+
+        self.priv_status = Gtk.Label(label="")
+        self.priv_status.get_style_context().add_class("muted")
+        self.priv_status.set_xalign(0)
+        p_card.pack_start(self.priv_status, False, False, 0)
+        box.pack_start(p_card, False, False, 0)
+
+        hs = Gtk.Label(label="SECURITY AUDIT & OPEN NETWORK PORTS")
+        hs.get_style_context().add_class("sec-hdr")
+        hs.set_xalign(0)
+        box.pack_start(hs, False, False, 2)
+
+        self.priv_tv = Gtk.TextView()
+        self.priv_tv.set_editable(False)
+        self.priv_tv.set_cursor_visible(False)
+        sc = Gtk.ScrolledWindow()
+        sc.set_size_request(-1, 145)
+        sc.add(self.priv_tv)
+        s_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        s_card.get_style_context().add_class("card")
+        s_card.pack_start(sc, True, True, 0)
+        box.pack_start(s_card, True, True, 0)
+
+        rf_p = Gtk.Button(label="REFRESH SECURITY AUDIT")
+        rf_p.connect("clicked", lambda *_: self.refresh_privacy_info())
+        box.pack_start(rf_p, False, False, 0)
+        return sc_page
+
+    def _set_acc_val(self, key: str, val) -> None:
+        acc = self._load_access_cfg()
+        acc[key] = val
+        self._save_access_cfg(acc)
+        if key == "text_scale":
+            self.apply_window_css()
+            self.rail.set_size_request(s_px(186), -1)
+            apply_window_scale(self, 790, 580)
+            self.resize(s_px(790), s_px(580))
+        subprocess.Popen(["myos-sound", "toggle"])
+
+    def on_toggle_sounds(self, *_) -> None:
+        os.makedirs(CFG_DIR, exist_ok=True)
+        flag = os.path.join(CFG_DIR, "sounds")
+        cur_on = not (os.path.exists(flag) and open(flag, encoding="utf-8").read().strip() == "off")
+        new_on = not cur_on
+        with open(flag, "w", encoding="utf-8") as f:
+            f.write("on\n" if new_on else "off\n")
+        self.snd_btn.set_label(f"SOUNDS: {'ON' if new_on else 'OFF'}")
+        ctx = self.snd_btn.get_style_context()
+        ctx.add_class("btn-active") if new_on else ctx.remove_class("btn-active")
+        if new_on:
+            subprocess.Popen(["myos-sound", "toggle"])
+
+    def on_toggle_high_contrast(self, *_) -> None:
+        acc = self._load_access_cfg()
+        hc = not bool(acc.get("high_contrast", False))
+        acc["high_contrast"] = hc
+        if hc:
+            acc["prev_style"] = self.cur_style
+            target = "swiss-signal" if "swiss-signal" in self.styles else "obsidian-deck"
+        else:
+            target = acc.get("prev_style", "bauhaus-paper")
+            if target not in self.styles:
+                target = "bauhaus-paper"
+        self._save_access_cfg(acc)
+        self.hc_btn.set_label(f"HIGH CONTRAST: {'ON' if hc else 'OFF'}")
+        ctx = self.hc_btn.get_style_context()
+        ctx.add_class("btn-active") if hc else ctx.remove_class("btn-active")
+        self.on_apply_style(target)
+
+    def on_toggle_camera(self, *_) -> None:
+        blocked = os.path.exists("/etc/myos_camera_off")
+        target = "on" if blocked else "off"
+        self.priv_status.set_text(f"UPDATING CAMERA ({target.upper()})...")
+        def work():
+            rc, out = run_cmd(["pkexec", "/usr/local/bin/myos-admin", "camera", target])
+            if rc == 0:
+                GLib.idle_add(self.refresh_privacy_info)
+                GLib.idle_add(self.priv_status.set_text, f"CAMERA: {'ALLOWED' if target == 'on' else 'BLOCKED'}")
+            else:
+                GLib.idle_add(self.priv_status.set_text, f"CAMERA ERR: {out[:40]}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_toggle_mic(self, *_) -> None:
+        os.makedirs(CFG_DIR, exist_ok=True)
+        flag = os.path.join(CFG_DIR, "mic_mute")
+        muted = os.path.exists(flag) and open(flag, encoding="utf-8").read().strip() == "1"
+        new_m = not muted
+        run_cmd(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "1" if new_m else "0"])
+        with open(flag, "w", encoding="utf-8") as f:
+            f.write("1\n" if new_m else "0\n")
+        self.refresh_privacy_info()
+        self.priv_status.set_text(f"MICROPHONE: {'MUTED' if new_m else 'ALLOWED'}")
+
+    def on_toggle_clip(self, *_) -> None:
+        os.makedirs(CFG_DIR, exist_ok=True)
+        flag = os.path.join(CFG_DIR, "clip_enabled")
+        enabled = not (os.path.exists(flag) and open(flag, encoding="utf-8").read().strip() == "off")
+        new_e = not enabled
+        with open(flag, "w", encoding="utf-8") as f:
+            f.write("on\n" if new_e else "off\n")
+        self.refresh_privacy_info()
+        self.priv_status.set_text(f"CLIPBOARD HISTORY: {'ON' if new_e else 'PAUSED'}")
+
+    def on_clear_clipboard(self, *_) -> None:
+        cpath = f"/tmp/myos-clip-{os.getuid()}.json"
+        if os.path.exists(cpath):
+            try:
+                os.remove(cpath)
+            except OSError:
+                pass
+        subprocess.run(["xclip", "-selection", "clipboard", "-i"], input=b"", check=False)
+        subprocess.run(["xclip", "-selection", "primary", "-i"], input=b"", check=False)
+        self.priv_status.set_text("CLIPBOARD & HISTORY CLEARED")
+
+    def on_clear_recent_trash(self, *_) -> None:
+        rec = os.path.join(HOME, ".local", "share", "recently-used.xbel")
+        if os.path.exists(rec):
+            try:
+                os.remove(rec)
+            except OSError:
+                pass
+        for sub in ("files", "info"):
+            tdir = os.path.join(HOME, ".local", "share", "Trash", sub)
+            if os.path.isdir(tdir):
+                for item in os.listdir(tdir):
+                    p = os.path.join(tdir, item)
+                    if os.path.islink(p) or not os.path.isdir(p):
+                        os.unlink(p)
+                    else:
+                        shutil.rmtree(p, ignore_errors=True)
+        self.priv_status.set_text("RECENT FILES & TRASH CLEARED")
+
+    def refresh_privacy_info(self) -> None:
+        cam_off = os.path.exists("/etc/myos_camera_off")
+        self.cam_btn.set_label(f"CAMERA: {'BLOCKED' if cam_off else 'ALLOWED'}")
+        ctx_c = self.cam_btn.get_style_context()
+        ctx_c.add_class("btn-danger") if cam_off else ctx_c.remove_class("btn-danger")
+
+        mic_muted = os.path.exists(os.path.join(CFG_DIR, "mic_mute")) and open(os.path.join(CFG_DIR, "mic_mute"), encoding="utf-8").read().strip() == "1"
+        if not mic_muted:
+            rc_m, out_m = run_cmd(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+            mic_muted = rc_m == 0 and "MUTED" in out_m
+        self.mic_btn.set_label(f"MIC INPUT: {'MUTED' if mic_muted else 'ALLOWED'}")
+        ctx_m = self.mic_btn.get_style_context()
+        ctx_m.add_class("btn-danger") if mic_muted else ctx_m.remove_class("btn-danger")
+
+        clip_on = not (os.path.exists(os.path.join(CFG_DIR, "clip_enabled")) and open(os.path.join(CFG_DIR, "clip_enabled"), encoding="utf-8").read().strip() == "off")
+        self.clip_btn.set_label(f"CLIPBOARD LOG: {'ON' if clip_on else 'PAUSED'}")
+        ctx_cl = self.clip_btn.get_style_context()
+        ctx_cl.add_class("btn-active") if clip_on else ctx_cl.remove_class("btn-active")
+
+        pw_custom = os.path.exists(os.path.join(CFG_DIR, ".pw_changed"))
+        boot_on = not (os.path.exists(os.path.join(CFG_DIR, "boot_auth")) and open(os.path.join(CFG_DIR, "boot_auth"), encoding="utf-8").read().strip() == "off")
+        cams = glob.glob("/dev/video*")
+        _, ports = run_cmd(["ss", "-tuln"])
+        txt = (
+            f"LOGIN SCREEN: {'ENABLED' if boot_on else 'DISABLED'}  |  PASSWORD: {'CUSTOM' if pw_custom else 'DEFAULT (CHANGE RECOMMENDED)'}\n"
+            f"CAMERA DEVICES: {len(cams)} ({'BLOCKED' if cam_off else 'ACTIVE'})  |  MIC: {'MUTED' if mic_muted else 'ACTIVE'}\n"
+            f"CLIPBOARD HISTORY: {'ACTIVE' if clip_on else 'PAUSED'}\n\n"
+            f"[LISTENING SOCKETS (ss -tuln)]\n{ports}"
+        )
+        self.priv_tv.get_buffer().set_text(txt)
+
+    def refresh_system_info(self) -> None:
+        _, bat_txt = run_cmd(["myos-bar-status", "bat"])
+        if hasattr(self, "sys_bat_lbl"):
+            if bat_txt.strip():
+                self.sys_bat_lbl.set_text(f"BATTERY STATUS: {bat_txt.strip()}")
+                self.sys_bat_lbl.show()
+            else:
+                self.sys_bat_lbl.hide()
+        _, info = run_cmd(["myos-sysinfo"])
+        _, inp = run_cmd(["xinput", "list", "--short"])
+        _, disks = run_cmd(["lsblk", "-o", "NAME,SIZE,FSTYPE,MOUNTPOINT"])
+        keys = (
+            "Super=Apps/Cmd/Files Search  Super+Space=Calc & Search  Super+K=Shortcuts\n"
+            "Super+C=QuickPanel  Super+N=Notifications  Super+S=Settings  Super+1/2=Workspace\n"
+            "Super+Left/Right/Up=Snap Tile  Super+Shift+1/2=Send Window  Super+M=Max\n"
+            "Super+L=Lock  Super+.=Emojis  Super+V=Clipboard  Print/Super+Shift+S=Capture\n"
+            "Super+Shift+N=Night Light  Super+Shift+A=Airplane  Ctrl+Alt+T=Terminal"
+        )
+        self.sys_tv.get_buffer().set_text(f"{info}\n[KEYS]\n{keys}\n\n[INPUT]\n{inp}\n\n[STORAGE]\n{disks}")
+
+
+if __name__ == "__main__":
+    tab = "styles"
+    if "--tab" in sys.argv:
+        idx = sys.argv.index("--tab")
+        if idx + 1 < len(sys.argv):
+            tab = sys.argv[idx + 1]
+    SettingsApp(initial_tab=tab)
+    Gtk.main()

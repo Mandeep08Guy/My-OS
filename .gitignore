@@ -1,0 +1,23 @@
+# Built images, caches, and temporary logs
+dist/
+build/
+out/
+*.iso
+*.img
+*.squashfs
+*.cpio
+*.log
+wget-log
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~

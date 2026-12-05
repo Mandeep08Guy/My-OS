@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Action
+Name=Make Executable (chmod +x)
+Tooltip=Allow this script, binary, or AppImage to run
+Icon=system-run
+Profiles=on_file;
+
+[X-Action-Profile on_file]
+Name=Make Executable
+SelectionCount==1
+Exec=sh -c 'chmod +x "$1" && notify-send -a MY-OS "FILE PERMISSIONS" "Executable (+x): $(basename "$1")"' _ %f

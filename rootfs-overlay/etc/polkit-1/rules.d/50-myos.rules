@@ -1,0 +1,15 @@
+// Allow active local sessions to switch login user (new user's lockscreen still enforces PAM password)
+polkit.addRule(function(action, subject) {
+    if (action.id === "org.myos.switchuser" && subject.active && subject.local) {
+        return polkit.Result.YES;
+    }
+    if (subject.isInGroup("sudo") || subject.isInGroup("netdev") || subject.isInGroup("plugdev") || subject.isInGroup("bluetooth")) {
+        if (action.id === "org.myos.power.profile" ||
+            action.id.indexOf("org.freedesktop.login1.") === 0 ||
+            action.id.indexOf("org.freedesktop.NetworkManager.") === 0 ||
+            action.id.indexOf("org.freedesktop.udisks2.") === 0 ||
+            action.id.indexOf("org.bluez.") === 0) {
+            return polkit.Result.YES;
+        }
+    }
+});

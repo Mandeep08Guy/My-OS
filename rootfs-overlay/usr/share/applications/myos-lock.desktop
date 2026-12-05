@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Lock Screen
+Comment=Lock Session
+Exec=myos-lock
+Icon=system-lock-screen
+Terminal=false
+Categories=System;
+StartupNotify=false

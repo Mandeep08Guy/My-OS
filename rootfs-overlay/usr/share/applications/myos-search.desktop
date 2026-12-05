@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Search
+GenericName=Search Everything
+Comment=Search applications, files, actions, and calculator
+Exec=myos-search
+Icon=system-search
+Terminal=false
+NoDisplay=true
+Categories=System;Utility;
+Keywords=search;find;files;apps;calculator;
+StartupNotify=false

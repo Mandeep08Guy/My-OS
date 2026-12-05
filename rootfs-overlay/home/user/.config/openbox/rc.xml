@@ -1,0 +1,290 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_config xmlns="http://openbox.org/3.4/rc" xmlns:xi="http://www.w3.org/2001/XInclude">
+  <resistance>
+    <strength>10</strength>
+    <screen_edge_strength>20</screen_edge_strength>
+  </resistance>
+  <focus>
+    <focusNew>yes</focusNew>
+    <followMouse>no</followMouse>
+    <focusLast>yes</focusLast>
+    <underMouse>no</underMouse>
+    <focusDelay>100</focusDelay>
+    <raiseOnFocus>no</raiseOnFocus>
+  </focus>
+  <placement>
+    <policy>Smart</policy>
+    <center>yes</center>
+    <monitor>Primary</monitor>
+    <primaryMonitor>1</primaryMonitor>
+  </placement>
+  <theme>
+    <name>MyOSBrutal</name>
+    <titleLayout>LIMC</titleLayout>
+    <keepBorder>yes</keepBorder>
+    <animateIconify>no</animateIconify>
+    <font place="ActiveWindow">
+      <name>JetBrains Mono</name>
+      <size>9</size>
+      <weight>Bold</weight>
+      <slant>Normal</slant>
+    </font>
+    <font place="InactiveWindow">
+      <name>JetBrains Mono</name>
+      <size>9</size>
+      <weight>Normal</weight>
+      <slant>Normal</slant>
+    </font>
+    <font place="MenuHeader">
+      <name>JetBrains Mono</name>
+      <size>9</size>
+      <weight>Bold</weight>
+      <slant>Normal</slant>
+    </font>
+    <font place="MenuItem">
+      <name>JetBrains Mono</name>
+      <size>9</size>
+      <weight>Normal</weight>
+      <slant>Normal</slant>
+    </font>
+    <font place="ActiveOnScreenDisplay">
+      <name>JetBrains Mono</name>
+      <size>9</size>
+      <weight>Bold</weight>
+      <slant>Normal</slant>
+    </font>
+  </theme>
+  <desktops>
+    <number>2</number>
+    <firstdesk>1</firstdesk>
+    <names>
+      <name>01</name>
+      <name>02</name>
+    </names>
+    <popupTime>300</popupTime>
+  </desktops>
+  <resize>
+    <drawContents>yes</drawContents>
+    <popupShow>Nonpixel</popupShow>
+  </resize>
+  <margins>
+    <top>34</top>
+    <bottom>60</bottom>
+    <left>0</left>
+    <right>0</right>
+  </margins>
+  <keyboard>
+    <chainQuitKey>C-g</chainQuitKey>
+    <!-- Triggered on Super_L release only via xcape -e 'Super_L=Alt_L|F1' -->
+    <keybind key="A-F1">
+      <action name="Execute"><command>myos-launcher</command></action>
+    </keybind>
+    <keybind key="A-space">
+      <action name="Execute"><command>myos-search</command></action>
+    </keybind>
+    <keybind key="W-space">
+      <action name="Execute"><command>myos-search</command></action>
+    </keybind>
+    <keybind key="W-c">
+      <action name="Execute"><command>myos-quickpanel</command></action>
+    </keybind>
+    <keybind key="W-n">
+      <action name="Execute"><command>myos-notif</command></action>
+    </keybind>
+    <keybind key="W-S-n">
+      <action name="Execute"><command>myos-osd night toggle</command></action>
+    </keybind>
+    <keybind key="W-S-a">
+      <action name="Execute"><command>myos-osd airplane toggle</command></action>
+    </keybind>
+    <keybind key="W-s">
+      <action name="Execute"><command>myos-settings</command></action>
+    </keybind>
+    <keybind key="W-k">
+      <action name="Execute"><command>myos-keys</command></action>
+    </keybind>
+    <keybind key="C-A-t">
+      <action name="Execute"><command>myos-terminal</command></action>
+    </keybind>
+    <keybind key="Print">
+      <action name="Execute"><command>myos-capture</command></action>
+    </keybind>
+    <keybind key="S-Print">
+      <action name="Execute"><command>myos-capture full</command></action>
+    </keybind>
+    <keybind key="W-S-s">
+      <action name="Execute"><command>myos-capture region</command></action>
+    </keybind>
+    <keybind key="W-l">
+      <action name="Execute"><command>myos-lock</command></action>
+    </keybind>
+    <keybind key="C-S-Escape">
+      <action name="Execute"><command>myos-tasks</command></action>
+    </keybind>
+    <keybind key="W-period">
+      <action name="Execute"><command>myos-symbols</command></action>
+    </keybind>
+    <keybind key="W-v">
+      <action name="Execute"><command>myos-symbols clip</command></action>
+    </keybind>
+    <keybind key="W-Return">
+      <action name="Execute"><command>myos-terminal</command></action>
+    </keybind>
+    <keybind key="W-b">
+      <action name="Execute"><command>myos-browser</command></action>
+    </keybind>
+    <keybind key="W-e">
+      <action name="Execute"><command>pcmanfm</command></action>
+    </keybind>
+    <keybind key="W-w">
+      <action name="Execute"><command>rofi -show window -theme ~/.config/rofi/myos.rasi</command></action>
+    </keybind>
+    <keybind key="XF86AudioRaiseVolume">
+      <action name="Execute"><command>myos-osd vol +5%</command></action>
+    </keybind>
+    <keybind key="XF86AudioLowerVolume">
+      <action name="Execute"><command>myos-osd vol -5%</command></action>
+    </keybind>
+    <keybind key="XF86AudioMute">
+      <action name="Execute"><command>myos-osd vol mute</command></action>
+    </keybind>
+    <keybind key="XF86AudioMicMute">
+      <action name="Execute"><command>myos-osd vol micmute</command></action>
+    </keybind>
+    <keybind key="XF86AudioPlay">
+      <action name="Execute"><command>myos-media play-pause</command></action>
+    </keybind>
+    <keybind key="XF86AudioPause">
+      <action name="Execute"><command>myos-media play-pause</command></action>
+    </keybind>
+    <keybind key="XF86AudioNext">
+      <action name="Execute"><command>myos-media next</command></action>
+    </keybind>
+    <keybind key="XF86AudioPrev">
+      <action name="Execute"><command>myos-media prev</command></action>
+    </keybind>
+    <keybind key="XF86AudioStop">
+      <action name="Execute"><command>myos-media stop</command></action>
+    </keybind>
+    <keybind key="XF86MonBrightnessUp">
+      <action name="Execute"><command>myos-osd bri +5%</command></action>
+    </keybind>
+    <keybind key="XF86MonBrightnessDown">
+      <action name="Execute"><command>myos-osd bri -5%</command></action>
+    </keybind>
+    <keybind key="XF86WLAN">
+      <action name="Execute"><command>myos-osd wlan</command></action>
+    </keybind>
+    <keybind key="XF86Tools">
+      <action name="Execute"><command>myos-settings</command></action>
+    </keybind>
+    <keybind key="A-F4">
+      <action name="Close"/>
+    </keybind>
+    <keybind key="W-q">
+      <action name="Close"/>
+    </keybind>
+    <keybind key="A-Tab">
+      <action name="NextWindow"><finalactions><action name="Focus"/><action name="Raise"/><action name="Unshade"/></finalactions></action>
+    </keybind>
+    <keybind key="W-Up">
+      <action name="Maximize"/>
+    </keybind>
+    <keybind key="W-m">
+      <action name="ToggleMaximize"/>
+    </keybind>
+    <keybind key="W-d">
+      <action name="ToggleShowDesktop"/>
+    </keybind>
+    <keybind key="W-Down">
+      <action name="Unmaximize"/>
+    </keybind>
+    <keybind key="W-Left">
+      <action name="UnmaximizeFull"/>
+      <action name="MoveResizeTo"><x>0</x><y>0</y><width>50%</width><height>100%</height></action>
+    </keybind>
+    <keybind key="W-Right">
+      <action name="UnmaximizeFull"/>
+      <action name="MoveResizeTo"><x>50%</x><y>0</y><width>50%</width><height>100%</height></action>
+    </keybind>
+    <keybind key="W-1">
+      <action name="GoToDesktop"><to>1</to></action>
+    </keybind>
+    <keybind key="W-2">
+      <action name="GoToDesktop"><to>2</to></action>
+    </keybind>
+    <keybind key="W-S-1">
+      <action name="SendToDesktop"><to>1</to><follow>yes</follow></action>
+    </keybind>
+    <keybind key="W-S-2">
+      <action name="SendToDesktop"><to>2</to><follow>yes</follow></action>
+    </keybind>
+    <keybind key="C-A-Left">
+      <action name="GoToDesktop"><to>left</to><wrap>yes</wrap></action>
+    </keybind>
+    <keybind key="C-A-Right">
+      <action name="GoToDesktop"><to>right</to><wrap>yes</wrap></action>
+    </keybind>
+    <keybind key="C-A-Delete">
+      <action name="Execute"><command>myos-power</command></action>
+    </keybind>
+  </keyboard>
+  <mouse>
+    <dragThreshold>4</dragThreshold>
+    <doubleClickTime>400</doubleClickTime>
+    <screenEdgeWarpTime>0</screenEdgeWarpTime>
+    <context name="Frame">
+      <mousebind button="A-Left" action="Drag"><action name="Move"/></mousebind>
+      <mousebind button="A-Right" action="Drag"><action name="Resize"/></mousebind>
+    </context>
+    <context name="Titlebar">
+      <mousebind button="Left" action="Drag"><action name="Move"/></mousebind>
+      <mousebind button="Left" action="DoubleClick"><action name="ToggleMaximize"/></mousebind>
+      <mousebind button="Right" action="Click"><action name="ShowMenu"><menu>client-menu</menu></action></mousebind>
+    </context>
+    <context name="Top"><mousebind button="Left" action="Drag"><action name="Resize"><edge>top</edge></action></mousebind></context>
+    <context name="Left"><mousebind button="Left" action="Drag"><action name="Resize"><edge>left</edge></action></mousebind></context>
+    <context name="Right"><mousebind button="Left" action="Drag"><action name="Resize"><edge>right</edge></action></mousebind></context>
+    <context name="Bottom"><mousebind button="Left" action="Drag"><action name="Resize"><edge>bottom</edge></action></mousebind></context>
+    <context name="Close"><mousebind button="Left" action="Click"><action name="Close"/></mousebind></context>
+    <context name="Maximize"><mousebind button="Left" action="Click"><action name="ToggleMaximize"/></mousebind></context>
+    <context name="Iconify"><mousebind button="Left" action="Click"><action name="Iconify"/></mousebind></context>
+    <context name="Root">
+      <mousebind button="Right" action="Press"><action name="ShowMenu"><menu>root-menu</menu></action></mousebind>
+    </context>
+  </mouse>
+  <applications>
+    <application class="Chromium*">
+      <maximized>yes</maximized>
+      <decor>yes</decor>
+    </application>
+    <application name="myos-desktop">
+      <decor>no</decor>
+      <focus>no</focus>
+      <layer>below</layer>
+      <skip_taskbar>yes</skip_taskbar>
+      <skip_pager>yes</skip_pager>
+    </application>
+    <application name="myos-quickpanel">
+      <decor>no</decor>
+      <focus>yes</focus>
+      <layer>above</layer>
+      <skip_taskbar>yes</skip_taskbar>
+      <skip_pager>yes</skip_pager>
+    </application>
+    <application name="myos-notif">
+      <decor>no</decor>
+      <focus>yes</focus>
+      <layer>above</layer>
+      <skip_taskbar>yes</skip_taskbar>
+      <skip_pager>yes</skip_pager>
+    </application>
+    <application name="myos-search">
+      <decor>no</decor>
+      <focus>yes</focus>
+      <layer>above</layer>
+      <skip_taskbar>yes</skip_taskbar>
+      <skip_pager>yes</skip_pager>
+    </application>
+  </applications>
+</openbox_config>

@@ -1,0 +1,17 @@
+#!/bin/sh
+# Non-blocking My-OS system indication sound player
+FLAG="$HOME/.config/myos/sounds"
+if [ -f "$FLAG" ] && [ "$(head -n1 "$FLAG" 2>/dev/null)" = "off" ]; then
+    exit 0
+fi
+
+EVENT="${1:-notif}"
+WAV="/usr/share/myos/sounds/${EVENT}.wav"
+[ -f "$WAV" ] || exit 0
+
+if command -v paplay >/dev/null 2>&1; then
+    paplay "$WAV" >/dev/null 2>&1 &
+elif command -v pw-play >/dev/null 2>&1; then
+    pw-play "$WAV" >/dev/null 2>&1 &
+fi
+exit 0

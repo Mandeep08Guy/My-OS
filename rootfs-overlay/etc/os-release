@@ -1,0 +1,7 @@
+NAME="My-OS"
+PRETTY_NAME="My-OS 1.0 (x86_64)"
+ID=myos
+ID_LIKE=debian
+VERSION_ID="1.0"
+VERSION="1.0"
+HOME_URL="https://localhost/"

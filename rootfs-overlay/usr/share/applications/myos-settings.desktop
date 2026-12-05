@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Styles & Settings
+Exec=myos-settings
+Icon=/usr/share/myos/icons/settings.svg
+Terminal=false
+Type=Application
+Categories=System;Settings;
+StartupNotify=true

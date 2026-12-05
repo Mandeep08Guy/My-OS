@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""My-OS Neo-Brutalist Notification Center, Universal Media Player & Do-Not-Disturb Drawer."""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import signal
+import subprocess
+import sys
+
+sys.path.insert(0, "/usr/local/lib")
+try:
+    from myos_scale import apply_window_scale, s_px, scale_css
+except Exception:
+    s_px = lambda v, _=None: int(v)
+    scale_css = lambda s, _=None: s
+    apply_window_scale = lambda w, ww, hh, _=None: w.set_default_size(ww, hh)
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
+
+HOME = os.path.expanduser("~")
+CFG_DIR = os.path.join(HOME, ".config", "myos")
+PID_FILE = f"/tmp/myos-notif-{os.getuid()}.pid"
+STYLES_JSON = "/usr/share/myos/styles.json"
+
+
+def _load_media_mod():
+    try:
+        loader = importlib.machinery.SourceFileLoader("myos_media", "/usr/local/bin/myos-media")
+        spec = importlib.util.spec_from_loader("myos_media", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+def load_active_style() -> dict:
+    with open(STYLES_JSON, "r", encoding="utf-8") as f:
+        styles = json.load(f)
+    p = os.path.join(CFG_DIR, "style")
+    name = open(p, encoding="utf-8").read().strip() if os.path.exists(p) else "bauhaus-paper"
+    return styles.get(name, styles["bauhaus-paper"])
+
+
+def run_cmd(args: list[str]) -> tuple[int, str]:
+    try:
+        res = subprocess.run(args, capture_output=True, text=True, timeout=4)
+        return res.returncode, (res.stdout or res.stderr or "").strip()
+    except Exception as exc:
+        return 1, str(exc)
+
+
+class NotifDrawer(Gtk.Window):
+    def __init__(self) -> None:
+        super().__init__(title="MY-OS // NOTIFICATIONS")
+        self.st = load_active_style()
+        self.set_wmclass("myos-notif", "myos-notif")
+        self.set_role("myos-notif")
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_keep_above(True)
+        apply_window_scale(self, 400, 480)
+
+        self.apply_css()
+        self.connect("key-press-event", self.on_key)
+        self.connect("destroy", self.on_destroy)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        root.get_style_context().add_class("panel-root")
+        self.add(root)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        hdr.get_style_context().add_class("panel-hdr")
+        title = Gtk.Label(label="NOTIFICATIONS // LOG")
+        title.get_style_context().add_class("mono-bold")
+        title.set_xalign(0)
+        close_btn = Gtk.Button(label="X")
+        close_btn.get_style_context().add_class("btn-close")
+        close_btn.connect("clicked", lambda *_: Gtk.main_quit())
+        hdr.pack_start(title, True, True, 0)
+        hdr.pack_end(close_btn, False, False, 0)
+        root.pack_start(hdr, False, False, 0)
+
+        ctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        ctrl.get_style_context().add_class("ctrl-bar")
+        self.dnd_btn = Gtk.Button(label="DND: OFF")
+        self.dnd_btn.connect("clicked", self.on_toggle_dnd)
+        clr_btn = Gtk.Button(label="CLEAR ALL")
+        clr_btn.get_style_context().add_class("btn-danger")
+        clr_btn.connect("clicked", self.on_clear_all)
+        ctrl.pack_start(self.dnd_btn, True, True, 0)
+        ctrl.pack_start(clr_btn, False, False, 0)
+        root.pack_start(ctrl, False, False, 0)
+
+        self.media_mod = _load_media_mod()
+        self.media_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.media_box.get_style_context().add_class("media-wrap")
+        root.pack_start(self.media_box, False, False, 0)
+
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc.set_vexpand(True)
+        self.list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.list_box.get_style_context().add_class("panel-body")
+        sc.add(self.list_box)
+        root.pack_start(sc, True, True, 0)
+
+        self.show_all()
+        self.media_box.hide()
+        self.position_top_right()
+        self.present_with_time(Gdk.CURRENT_TIME)
+        self.refresh()
+        GLib.timeout_add_seconds(2, self._tick_media)
+
+    def apply_css(self) -> None:
+        st = self.st
+        css = f"""
+        * {{ border-radius: 0px; font-family: "JetBrains Mono", "Inter", monospace; }}
+        window {{ background: {st["bg"]}; color: {st["ink"]}; }}
+        .panel-root {{ background: {st["bg"]}; border: 2px solid {st["ink"]}; }}
+        .panel-hdr {{ background: {st["ink"]}; color: {st["surface"]}; padding: 8px 12px; }}
+        .mono-bold {{ font-weight: 800; font-size: 12px; letter-spacing: 0.8px; color: {st["surface"]}; }}
+        .ctrl-bar {{ background: {st["stone"]}; border-bottom: 2px solid {st["ink"]}; padding: 8px 10px; }}
+        .media-wrap {{ background: {st["stone"]}; border-bottom: 2px solid {st["ink"]}; padding: 8px 10px; }}
+        .panel-body {{ padding: 10px; background: {st["bg"]}; }}
+        .card {{ background: {st["surface"]}; border: 2px solid {st["ink"]}; padding: 8px 10px; }}
+        .app-lbl {{ font-weight: 800; font-size: 10px; color: {st["primary"]}; }}
+        .media-badge {{ font-weight: 800; font-size: 9.5px; background: {st["accent"]}; color: #121212; padding: 2px 6px; }}
+        .sum-lbl {{ font-weight: 800; font-size: 11px; color: {st["ink"]}; }}
+        .body-lbl {{ font-size: 10px; color: {st["muted"]}; }}
+        button {{ background: {st["surface"]}; color: {st["ink"]}; border: 2px solid {st["ink"]}; padding: 4px 8px; font-size: 10px; font-weight: 700; }}
+        button:hover {{ background: {st["accent"]}; color: #121212; }}
+        .btn-active {{ background: {st["accent"]}; color: #121212; }}
+        .btn-danger {{ background: {st["primary"]}; color: #FFFFFF; }}
+        .btn-close {{ background: {st["primary"]}; color: #FFFFFF; border: 1px solid {st["surface"]}; padding: 2px 7px; }}
+        """
+        prov = Gtk.CssProvider()
+        prov.load_from_data(scale_css(css).encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+    def position_top_right(self) -> None:
+        disp = Gdk.Display.get_default()
+        mon = disp.get_primary_monitor() or disp.get_monitor(0)
+        geo = mon.get_geometry()
+        alloc = self.get_allocation()
+        self.move(max(0, geo.x + geo.width - alloc.width - 12), geo.y + s_px(42))
+
+    def on_key(self, _w, event) -> bool:
+        if event.keyval == Gdk.KEY_Escape:
+            Gtk.main_quit()
+            return True
+        return False
+
+    def on_destroy(self, *_) -> None:
+        try:
+            if os.path.exists(PID_FILE):
+                os.remove(PID_FILE)
+        except OSError:
+            pass
+        Gtk.main_quit()
+
+    def sync_dnd_btn(self) -> None:
+        rc, out = run_cmd(["dunstctl", "is-paused"])
+        paused = rc == 0 and out.strip().lower() == "true"
+        self.dnd_btn.set_label(f"DND: {'ON (MUTED)' if paused else 'OFF'}")
+        ctx = self.dnd_btn.get_style_context()
+        ctx.add_class("btn-active") if paused else ctx.remove_class("btn-active")
+
+    def on_toggle_dnd(self, *_) -> None:
+        run_cmd(["dunstctl", "set-paused", "toggle"])
+        self.sync_dnd_btn()
+
+    def on_clear_all(self, *_) -> None:
+        run_cmd(["dunstctl", "close-all"])
+        run_cmd(["dunstctl", "history-clear"])
+        self.refresh()
+
+    def _tick_media(self) -> bool:
+        self.refresh_media()
+        return True
+
+    def _on_media_act(self, action: str, bus_name: str) -> None:
+        if self.media_mod:
+            self.media_mod.send_action(action, bus_name)
+        GLib.timeout_add(160, lambda: (self.refresh_media(), False)[1])
+
+    def refresh_media(self) -> None:
+        for ch in self.media_box.get_children():
+            self.media_box.remove(ch)
+        players = self.media_mod.list_players() if self.media_mod else []
+        if not players:
+            self.media_box.hide()
+            return
+        for pl in players[:2]:
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            card.get_style_context().add_class("card")
+
+            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            state_lbl = Gtk.Label(label=f"{pl['app'].upper()} // {pl['status'].upper()}", xalign=0)
+            state_lbl.get_style_context().add_class("media-badge")
+            top.pack_start(state_lbl, False, False, 0)
+            card.pack_start(top, False, False, 0)
+
+            tlbl = Gtk.Label(label=pl["title"][:48], xalign=0)
+            tlbl.get_style_context().add_class("sum-lbl")
+            card.pack_start(tlbl, False, False, 0)
+            if pl.get("artist"):
+                albl = Gtk.Label(label=pl["artist"][:52], xalign=0)
+                albl.get_style_context().add_class("body-lbl")
+                card.pack_start(albl, False, False, 0)
+
+            btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            prev_b = Gtk.Button(label="|< PREV")
+            prev_b.set_sensitive(pl.get("can_prev", True))
+            prev_b.connect("clicked", lambda _b, bn=pl["bus"]: self._on_media_act("prev", bn))
+
+            pp_txt = "PAUSE" if pl["status"] == "Playing" else "PLAY"
+            pp_b = Gtk.Button(label=pp_txt)
+            pp_b.get_style_context().add_class("btn-active")
+            pp_b.connect("clicked", lambda _b, bn=pl["bus"]: self._on_media_act("play-pause", bn))
+
+            next_b = Gtk.Button(label="NEXT >|")
+            next_b.set_sensitive(pl.get("can_next", True))
+            next_b.connect("clicked", lambda _b, bn=pl["bus"]: self._on_media_act("next", bn))
+
+            stop_b = Gtk.Button(label="STOP")
+            stop_b.get_style_context().add_class("btn-danger")
+            stop_b.connect("clicked", lambda _b, bn=pl["bus"]: self._on_media_act("stop", bn))
+
+            for b in (prev_b, pp_b, next_b, stop_b):
+                btns.pack_start(b, True, True, 0)
+            card.pack_start(btns, False, False, 0)
+            self.media_box.pack_start(card, False, False, 0)
+        self.media_box.show_all()
+        self.media_box.show()
+
+    def refresh(self) -> None:
+        self.sync_dnd_btn()
+        self.refresh_media()
+        for ch in self.list_box.get_children():
+            self.list_box.remove(ch)
+
+        items = []
+        rc, raw = run_cmd(["dunstctl", "history"])
+        if rc == 0 and raw:
+            try:
+                parsed = json.loads(raw)
+                data = parsed.get("data", [])
+                if data and isinstance(data[0], list):
+                    items = data[0]
+            except Exception:
+                items = []
+
+        if not items:
+            empty = Gtk.Label(label="NO NOTIFICATIONS IN HISTORY", xalign=0)
+            empty.get_style_context().add_class("body-lbl")
+            self.list_box.pack_start(empty, False, False, 10)
+        else:
+            for it in items:
+                nid = (it.get("id") or {}).get("data")
+                app = str((it.get("appname") or {}).get("data") or "SYSTEM").upper()
+                summ = str((it.get("summary") or {}).get("data") or "")
+                body_txt = str((it.get("body") or {}).get("data") or "")
+
+                card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                card.get_style_context().add_class("card")
+
+                top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                albl = Gtk.Label(label=app, xalign=0)
+                albl.get_style_context().add_class("app-lbl")
+                top.pack_start(albl, True, True, 0)
+
+                if nid is not None:
+                    pop_b = Gtk.Button(label="POP")
+                    pop_b.connect("clicked", lambda _b, i=nid: (run_cmd(["dunstctl", "history-pop", str(i)]), self.refresh()))
+                    rm_b = Gtk.Button(label="DEL")
+                    rm_b.connect("clicked", lambda _b, i=nid: (run_cmd(["dunstctl", "history-rm", str(i)]), self.refresh()))
+                    top.pack_end(rm_b, False, False, 0)
+                    top.pack_end(pop_b, False, False, 0)
+
+                card.pack_start(top, False, False, 0)
+                if summ:
+                    slbl = Gtk.Label(label=summ, xalign=0)
+                    slbl.set_line_wrap(True)
+                    slbl.get_style_context().add_class("sum-lbl")
+                    card.pack_start(slbl, False, False, 0)
+                if body_txt:
+                    blbl = Gtk.Label(label=body_txt, xalign=0)
+                    blbl.set_line_wrap(True)
+                    blbl.get_style_context().add_class("body-lbl")
+                    card.pack_start(blbl, False, False, 0)
+                self.list_box.pack_start(card, False, False, 0)
+
+        self.list_box.show_all()
+
+
+if __name__ == "__main__":
+    if os.path.exists(PID_FILE):
+        try:
+            old_pid = int(open(PID_FILE, encoding="utf-8").read().strip())
+            os.kill(old_pid, signal.SIGTERM)
+            raise SystemExit(0)
+        except Exception:
+            pass
+    with open(PID_FILE, "w", encoding="utf-8") as f:
+        f.write(str(os.getpid()))
+    NotifDrawer()
+    Gtk.main()

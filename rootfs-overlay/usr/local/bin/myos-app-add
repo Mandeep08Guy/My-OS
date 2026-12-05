@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""My-OS Executable / AppImage / Script Registrar — supports This User Only or All Users."""
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+sys.path.insert(0, "/usr/local/lib")
+try:
+    from myos_scale import apply_window_scale, scale_css
+except Exception:
+    scale_css = lambda s, _=None: s
+    apply_window_scale = lambda w, ww, hh, _=None: w.set_default_size(ww, hh)
+
+HOME = os.path.expanduser("~")
+CFG_DIR = os.path.join(HOME, ".config", "myos")
+STYLES_JSON = "/usr/share/myos/styles.json"
+USER_APPS_DIR = os.path.join(HOME, ".local", "share", "applications")
+
+
+def load_style() -> dict:
+    styles = json.load(open(STYLES_JSON, "r", encoding="utf-8"))
+    p = os.path.join(CFG_DIR, "style")
+    name = open(p, encoding="utf-8").read().strip() if os.path.exists(p) else "bauhaus-paper"
+    return styles.get(name, styles["bauhaus-paper"])
+
+
+def is_multiuser_enabled() -> bool:
+    if os.path.exists("/etc/myos_multiuser"):
+        try:
+            return open("/etc/myos_multiuser", "r", encoding="utf-8").read().strip().lower() != "off"
+        except OSError:
+            pass
+    return True
+
+
+def register_executable(
+    exe_path: str, name: str = "", in_term: bool = False, on_desktop: bool = False, all_users: bool = False
+) -> str:
+    abs_p = os.path.abspath(os.path.expanduser(exe_path.strip()))
+    if not os.path.isfile(abs_p):
+        raise RuntimeError(f"Executable file not found: {abs_p}")
+
+    mode = os.stat(abs_p).st_mode
+    os.chmod(abs_p, mode | 0o755)
+
+    clean_name = name.strip() or os.path.splitext(os.path.basename(abs_p))[0]
+    slug = re.sub(r"[^a-z0-9]+", "-", clean_name.lower()).strip("-") or "custom-app"
+    desktop_id = f"myos-custom-{slug}.desktop"
+
+    if all_users:
+        res = subprocess.run(
+            ["pkexec", "/usr/local/bin/myos-admin", "install-custom-app", abs_p, clean_name, desktop_id, "1" if in_term else "0"],
+            capture_output=True, text=True, check=False,
+        )
+        if res.returncode != 0:
+            raise RuntimeError((res.stderr or res.stdout or f"pkexec exit {res.returncode}").strip())
+        dst = f"/usr/share/applications/{desktop_id}"
+        content = open(dst, "r", encoding="utf-8", errors="ignore").read() if os.path.exists(dst) else ""
+    else:
+        os.makedirs(USER_APPS_DIR, exist_ok=True)
+        dst = os.path.join(USER_APPS_DIR, desktop_id)
+        quoted_exec = shlex.quote(abs_p)
+        content = (
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            f"Name={clean_name}\n"
+            f"Comment=Custom executable ({os.path.basename(abs_p)})\n"
+            f"Exec={quoted_exec}\n"
+            "Icon=application-x-executable\n"
+            f"Terminal={'true' if in_term else 'false'}\n"
+            "Categories=Utility;Application;\n"
+            "StartupNotify=false\n"
+        )
+        with open(dst, "w", encoding="utf-8", newline="\n") as f:
+            f.write(content)
+        os.chmod(dst, 0o644)
+        subprocess.run(["update-desktop-database", USER_APPS_DIR], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    if on_desktop and content:
+        desk = os.path.join(HOME, "Desktop")
+        os.makedirs(desk, exist_ok=True)
+        dsk_dst = os.path.join(desk, desktop_id)
+        with open(dsk_dst, "w", encoding="utf-8", newline="\n") as f:
+            f.write(content + ("\n" if not content.endswith("\n") else "") + "X-XFCE-Trusted=true\n")
+        os.chmod(dsk_dst, 0o755)
+        os.makedirs(CFG_DIR, exist_ok=True)
+        with open(os.path.join(CFG_DIR, "desktop_icons"), "w", encoding="utf-8") as f:
+            f.write("on\n")
+        subprocess.run(["myos-style", "sync"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    return dst
+
+
+def run_gui(initial_file: str = "") -> None:
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, Gtk
+
+    class AddAppWindow(Gtk.Window):
+        def __init__(self) -> None:
+            super().__init__(title="MY-OS // ADD EXECUTABLE APP")
+            self.st = load_style()
+            multi_on = is_multiuser_enabled()
+            apply_window_scale(self, 540, 380 if multi_on else 320)
+            self.set_resizable(False)
+            self.set_position(Gtk.WindowPosition.CENTER)
+            self.connect("destroy", Gtk.main_quit)
+            self.connect("key-press-event", lambda _w, e: Gtk.main_quit() if e.keyval == Gdk.KEY_Escape else False)
+
+            st = self.st
+            css = f"""
+            * {{ border-radius: 0px; font-family: "JetBrains Mono", "Inter", monospace; }}
+            window {{ background: {st["bg"]}; color: {st["ink"]}; }}
+            .frame {{ border: 2px solid {st["ink"]}; background: {st["surface"]}; padding: 14px; }}
+            .hdr {{ font-weight: 800; font-size: 12px; color: {st["ink"]}; border-bottom: 2px solid {st["ink"]}; padding-bottom: 6px; }}
+            .lbl {{ font-weight: 700; font-size: 11px; color: {st["ink"]}; }}
+            .muted {{ font-size: 10px; color: {st["muted"]}; }}
+            entry {{ background: {st["bg"]}; color: {st["ink"]}; border: 2px solid {st["ink"]}; padding: 6px 8px; font-size: 11px; }}
+            button {{ background: {st["bg"]}; color: {st["ink"]}; border: 2px solid {st["ink"]}; padding: 6px 12px; font-weight: 700; font-size: 10.5px; }}
+            button:hover {{ background: {st["accent"]}; color: #121212; }}
+            .btn-pri {{ background: {st["primary"]}; color: #FFFFFF; }}
+            """
+            prov = Gtk.CssProvider()
+            prov.load_from_data(scale_css(css).encode("utf-8"))
+            Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+            root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            root.get_style_context().add_class("frame")
+            self.add(root)
+
+            hdr = Gtk.Label(label="ADD EXECUTABLE FILE (./APP, .APPIMAGE, SCRIPT) TO APPS", xalign=0)
+            hdr.get_style_context().add_class("hdr")
+            root.pack_start(hdr, False, False, 0)
+
+            p_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            self.path_ent = Gtk.Entry(text=initial_file)
+            self.path_ent.set_placeholder_text("/path/to/app or ./AppImage")
+            pick_b = Gtk.Button(label="BROWSE...")
+            pick_b.connect("clicked", self.on_browse)
+            p_row.pack_start(self.path_ent, True, True, 0)
+            p_row.pack_end(pick_b, False, False, 0)
+            root.pack_start(p_row, False, False, 0)
+
+            n_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            nl = Gtk.Label(label="APP NAME", xalign=0)
+            nl.get_style_context().add_class("lbl")
+            nl.set_width_chars(10)
+            def_name = os.path.splitext(os.path.basename(initial_file))[0] if initial_file else ""
+            self.name_ent = Gtk.Entry(text=def_name)
+            self.name_ent.set_placeholder_text("Display Name in Launcher & Settings")
+            n_row.pack_start(nl, False, False, 0)
+            n_row.pack_start(self.name_ent, True, True, 0)
+            root.pack_start(n_row, False, False, 0)
+
+            self.rb_user = Gtk.RadioButton.new_with_label(None, "INSTALL FOR THIS USER ONLY (PRIVATE)")
+            self.rb_all = Gtk.RadioButton.new_with_label_from_widget(self.rb_user, "INSTALL FOR ALL USERS (SHARED SYSTEM-WIDE)")
+            if multi_on:
+                sc_lbl = Gtk.Label(label="INSTALL SCOPE:", xalign=0)
+                sc_lbl.get_style_context().add_class("lbl")
+                root.pack_start(sc_lbl, False, False, 0)
+                root.pack_start(self.rb_user, False, False, 0)
+                root.pack_start(self.rb_all, False, False, 0)
+
+            self.chk_term = Gtk.CheckButton(label="RUN INSIDE TERMINAL WINDOW (CLI EXECUTABLE)")
+            self.chk_desk = Gtk.CheckButton(label="ALSO CREATE DESKTOP SHORTCUT")
+            root.pack_start(self.chk_term, False, False, 0)
+            root.pack_start(self.chk_desk, False, False, 0)
+
+            self.status_lbl = Gtk.Label(label="chmod +x will be applied automatically on add.", xalign=0)
+            self.status_lbl.get_style_context().add_class("muted")
+            root.pack_start(self.status_lbl, False, False, 0)
+
+            act = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            cancel_b = Gtk.Button(label="CLOSE")
+            cancel_b.connect("clicked", lambda *_: Gtk.main_quit())
+            save_b = Gtk.Button(label="ADD TO APP LIST")
+            save_b.get_style_context().add_class("btn-pri")
+            save_b.connect("clicked", self.on_add)
+            act.pack_end(save_b, False, False, 0)
+            act.pack_end(cancel_b, False, False, 0)
+            root.pack_end(act, False, False, 0)
+
+            self.show_all()
+
+        def on_browse(self, *_) -> None:
+            dlg = Gtk.FileChooserDialog(title="SELECT EXECUTABLE / APPIMAGE", parent=self, action=Gtk.FileChooserAction.OPEN)
+            dlg.add_buttons("CANCEL", Gtk.ResponseType.CANCEL, "SELECT", Gtk.ResponseType.OK)
+            dl = os.path.join(HOME, "Downloads")
+            dlg.set_current_folder(dl if os.path.isdir(dl) else HOME)
+            resp = dlg.run()
+            fn = dlg.get_filename() if resp == Gtk.ResponseType.OK else None
+            dlg.destroy()
+            if fn:
+                self.path_ent.set_text(fn)
+                if not self.name_ent.get_text().strip():
+                    self.name_ent.set_text(os.path.splitext(os.path.basename(fn))[0])
+
+        def on_add(self, *_) -> None:
+            try:
+                dst = register_executable(
+                    self.path_ent.get_text(),
+                    self.name_ent.get_text(),
+                    self.chk_term.get_active(),
+                    self.chk_desk.get_active(),
+                    self.rb_all.get_active(),
+                )
+                subprocess.Popen(["myos-sound", "toggle"])
+                subprocess.run(["notify-send", "-a", "MY-OS", "APP ADDED", os.path.basename(dst)], check=False)
+                Gtk.main_quit()
+            except Exception as exc:
+                self.status_lbl.set_text(str(exc)[:60])
+
+    AddAppWindow()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--register":
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--register", required=True)
+        ap.add_argument("--name", default="")
+        ap.add_argument("--terminal", action="store_true")
+        ap.add_argument("--desktop", action="store_true")
+        ap.add_argument("--all-users", action="store_true")
+        ns = ap.parse_args()
+        print(register_executable(ns.register, ns.name, ns.terminal, ns.desktop, ns.all_users))
+    else:
+        run_gui(sys.argv[1] if len(sys.argv) > 1 else "")

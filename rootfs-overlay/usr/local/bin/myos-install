@@ -1,0 +1,2037 @@
+#!/usr/bin/env python3
+"""My-OS Neo-Brutalist Live Storage Installer (Erase Disk or Partition + UEFI/BIOS GRUB)."""
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, "/usr/local/lib")
+try:
+    from myos_scale import apply_window_scale, s_px, scale_css
+except Exception:
+    s_px = lambda v, _=None: int(v)
+    scale_css = lambda s, _=None: s
+    apply_window_scale = lambda w, ww, hh, _=None: w.set_default_size(ww, hh)
+
+STYLES_JSON = "/usr/share/myos/styles.json"
+DEFAULT_STYLE = "bauhaus-paper"
+TARGET_MNT = "/mnt/target"
+
+COMMON_TIMEZONES = [
+    "UTC",
+    "Asia/Kolkata",
+    "America/New_York",
+    "America/Chicago",
+    "America/Denver",
+    "America/Los_Angeles",
+    "Europe/London",
+    "Europe/Berlin",
+    "Europe/Paris",
+    "Asia/Tokyo",
+    "Asia/Singapore",
+    "Australia/Sydney",
+]
+
+
+def fmt_bytes(size_b: int) -> str:
+    if size_b <= 0:
+        return "0 B"
+    val = float(size_b)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if val < 1024.0 or unit == "TiB":
+            return f"{val:.1f} {unit}" if unit not in ("B", "KiB") else f"{int(val)} {unit}"
+        val /= 1024.0
+    return f"{size_b} B"
+
+
+def run_out(cmd: list[str]) -> tuple[int, str]:
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        out = (res.stdout or "") + (("\n" + res.stderr) if res.stderr else "")
+        return res.returncode, out.strip()
+    except OSError as exc:
+        return 1, str(exc)
+
+
+def part_path(disk: str, num: int) -> str:
+    if disk and disk[-1].isdigit():
+        return f"{disk}p{num}"
+    return f"{disk}{num}"
+
+
+def _ensure_live_mount() -> None:
+    if os.path.isfile("/run/live/medium/live/filesystem.squashfs"):
+        return
+    devs: list[str] = []
+    if os.path.isfile("/run/live/medium_dev"):
+        d = open("/run/live/medium_dev", encoding="utf-8").read().strip()
+        if d:
+            devs.append(d)
+    rc, raw = run_out(["lsblk", "-rn", "-o", "PATH,LABEL"])
+    if rc == 0:
+        for line in raw.splitlines():
+            parts_l = line.split(None, 1)
+            if len(parts_l) == 2 and parts_l[1].strip() == "MY_OS":
+                devs.append(parts_l[0].strip())
+    for fallback in ("/dev/sr0", "/dev/sr1"):
+        if os.path.exists(fallback):
+            devs.append(fallback)
+    seen: set[str] = set()
+    for d in devs:
+        if d in seen or not os.path.exists(d):
+            continue
+        seen.add(d)
+        if os.geteuid() != 0:
+            run_out(["udisksctl", "mount", "-b", d, "--no-user-interaction"])
+            if os.path.isfile("/run/live/medium/live/filesystem.squashfs"):
+                return
+            continue
+        run_out(["mkdir", "-p", "/run/live/medium"])
+        run_out(["mount", "-o", "ro", d, "/run/live/medium"])
+        if os.path.isfile("/run/live/medium/live/filesystem.squashfs"):
+            return
+        run_out(["umount", "/run/live/medium"])
+
+
+def find_live_medium() -> tuple[str | None, str | None, str | None, str | None]:
+    """Return (medium_dir, squashfs_path, live_disk_path, live_source)."""
+    _ensure_live_mount()
+    for candidate in ("/run/live/medium", "/lib/live/mount/medium"):
+        sq = os.path.join(candidate, "live", "filesystem.squashfs")
+        if os.path.isfile(sq):
+            rc, src = run_out(["findmnt", "-n", "-o", "SOURCE", candidate])
+            src_dev = src.splitlines()[0].strip() if rc == 0 and src.strip() else None
+            live_disk = None
+            if src_dev and src_dev.startswith("/dev/"):
+                rc2, pk = run_out(["lsblk", "-no", "PKNAME", src_dev])
+                pkname = pk.splitlines()[0].strip() if rc2 == 0 and pk.strip() else ""
+                if pkname:
+                    live_disk = f"/dev/{pkname}"
+                else:
+                    live_disk = src_dev
+            return candidate, sq, live_disk, src_dev
+    return None, None, None, None
+
+
+def list_storage(live_disk: str | None) -> tuple[list[dict], list[dict], list[dict]]:
+    """Return (eligible_disks, root_partitions, efi_partitions) excluding live media."""
+    rc, raw = run_out([
+        "lsblk", "-J", "-b", "-o",
+        "NAME,PATH,SIZE,TYPE,FSTYPE,LABEL,PARTTYPE,MOUNTPOINT,MODEL,RM,TRAN",
+    ])
+    if rc != 0:
+        return [], [], []
+    data = json.loads(raw)
+    disks: list[dict] = []
+    parts: list[dict] = []
+    efis: list[dict] = []
+
+    def walk_parts(children: list[dict], parent_disk: str, parent_model: str, disk_all: list[dict]) -> None:
+        for c in children or []:
+            ctype = c.get("type", "")
+            cpath = c.get("path") or f"/dev/{c.get('name', '')}"
+            csize = int(c.get("size") or 0)
+            fstype = (c.get("fstype") or "").lower()
+            ptype = (c.get("parttype") or "").lower()
+            if ctype == "part":
+                info = {
+                    "path": cpath,
+                    "name": c.get("name", ""),
+                    "size": csize,
+                    "fstype": fstype or "unformatted",
+                    "label": c.get("label") or "",
+                    "mount": c.get("mountpoint") or "",
+                    "disk": parent_disk,
+                    "model": parent_model,
+                    "is_esp": (ptype == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" or fstype in ("vfat", "fat32")),
+                }
+                disk_all.append(info)
+                if fstype != "swap":
+                    if csize >= 2000 * 1024**2 and not info["is_esp"]:
+                        parts.append(info)
+                    if info["is_esp"] and 32 * 1024**2 <= csize <= 2 * 1024**3:
+                        efis.append(info)
+            if c.get("children"):
+                walk_parts(c["children"], parent_disk, parent_model, disk_all)
+
+    for dev in data.get("blockdevices", []):
+        if dev.get("type") != "disk":
+            continue
+        name = dev.get("name", "")
+        path = dev.get("path") or f"/dev/{name}"
+        if name.startswith(("loop", "ram", "zram", "fd", "sr")):
+            continue
+        if live_disk and path == live_disk:
+            continue
+        size = int(dev.get("size") or 0)
+        if size < 2 * 1024**3:
+            continue
+        model = (dev.get("model") or "Generic Disk").strip()
+        tran = (dev.get("tran") or "").upper()
+        if not tran:
+            if name.startswith("nvme"):
+                tran = "NVME"
+            elif name.startswith("vd"):
+                tran = "VIRTIO"
+            else:
+                tran = "DISK"
+        disk_all: list[dict] = []
+        walk_parts(dev.get("children", []), path, model, disk_all)
+        disks.append({
+            "path": path,
+            "name": name,
+            "size": size,
+            "model": model,
+            "tran": tran,
+            "rm": bool(dev.get("rm")),
+            "children_all": disk_all,
+        })
+
+    return disks, parts, efis
+
+
+def disk_layout_sysfs(disk_info: dict) -> tuple[list[dict], list[dict]]:
+    """Build ordered list of partitions + free gaps for a disk using world-readable /sys/block."""
+    dname = disk_info["name"]
+    dpath = disk_info["path"]
+    dsize_b = int(disk_info["size"])
+    sys_dir = f"/sys/block/{dname}"
+    total_sec = dsize_b // 512
+    try:
+        if os.path.exists(f"{sys_dir}/size"):
+            total_sec = int(open(f"{sys_dir}/size", encoding="utf-8").read().strip())
+    except Exception:
+        pass
+    total_mb = max(2, (total_sec * 512) // (1024 * 1024))
+
+    by_name = {p["name"]: p for p in disk_info.get("children_all", [])}
+    real_slices: list[dict] = []
+    for p_name, meta in by_name.items():
+        s_file = f"{sys_dir}/{p_name}/start"
+        sz_file = f"{sys_dir}/{p_name}/size"
+        s_mb = 0
+        e_mb = 0
+        if os.path.exists(s_file) and os.path.exists(sz_file):
+            try:
+                st_sec = int(open(s_file, encoding="utf-8").read().strip())
+                ln_sec = int(open(sz_file, encoding="utf-8").read().strip())
+                s_mb = max(1, (st_sec * 512) // (1024 * 1024))
+                e_mb = max(s_mb + 1, ((st_sec + ln_sec) * 512) // (1024 * 1024))
+            except Exception:
+                pass
+        sl = dict(meta)
+        sl.update({"kind": "part", "start_mb": s_mb, "end_mb": e_mb, "size_mb": max(1, meta["size"] // (1024 * 1024))})
+        real_slices.append(sl)
+
+    real_slices.sort(key=lambda x: (x["start_mb"], x["name"]))
+    timeline: list[dict] = []
+    gaps: list[dict] = []
+    cursor = 1
+    for sl in real_slices:
+        if sl["start_mb"] > cursor + 128:
+            g = {
+                "kind": "free",
+                "disk": dpath,
+                "model": disk_info["model"],
+                "start_mb": cursor,
+                "end_mb": sl["start_mb"],
+                "size_mb": sl["start_mb"] - cursor,
+                "size": (sl["start_mb"] - cursor) * 1024 * 1024,
+            }
+            timeline.append(g)
+            gaps.append(g)
+        timeline.append(sl)
+        cursor = max(cursor, sl["end_mb"])
+
+    if total_mb - 1 > cursor + 128:
+        g = {
+            "kind": "free",
+            "disk": dpath,
+            "model": disk_info["model"],
+            "start_mb": cursor,
+            "end_mb": total_mb - 1,
+            "size_mb": (total_mb - 1) - cursor,
+            "size": ((total_mb - 1) - cursor) * 1024 * 1024,
+        }
+        timeline.append(g)
+        gaps.append(g)
+
+    if not real_slices and not timeline and total_mb > 128:
+        g = {
+            "kind": "free",
+            "disk": dpath,
+            "model": disk_info["model"],
+            "start_mb": 1,
+            "end_mb": total_mb - 1,
+            "size_mb": total_mb - 2,
+            "size": (total_mb - 2) * 1024 * 1024,
+        }
+        timeline.append(g)
+        gaps.append(g)
+
+    return timeline, gaps
+
+
+def list_timezones() -> list[str]:
+    rc, out = run_out(["timedatectl", "list-timezones"])
+    tzs = [line.strip() for line in out.splitlines() if line.strip()] if rc == 0 else []
+    merged: list[str] = []
+    seen: set[str] = set()
+    for tz in COMMON_TIMEZONES + tzs:
+        if tz not in seen and os.path.exists(f"/usr/share/zoneinfo/{tz}"):
+            seen.add(tz)
+            merged.append(tz)
+    return merged or ["UTC"]
+
+
+def _existing_system_names() -> set[str]:
+    names: set[str] = set()
+    for p in ("/etc/passwd", "/etc/group"):
+        try:
+            for line in open(p, "r", encoding="utf-8", errors="ignore"):
+                col = line.split(":", 1)[0].strip()
+                if col and col != "user":
+                    names.add(col)
+        except OSError:
+            pass
+    return names
+
+
+def validate_username(name: str) -> str | None:
+    if not name:
+        return "USERNAME IS REQUIRED"
+    if name in ("root", "daemon", "bin", "sys", "nobody", "guest"):
+        return f"RESERVED USERNAME: {name}"
+    if not re.match(r"^[a-z_][a-z0-9_-]{0,30}$", name):
+        return "USERNAME MUST MATCH ^[a-z_][a-z0-9_-]{0,30}$"
+    if name in _existing_system_names():
+        return f"USERNAME '{name}' CONFLICTS WITH SYSTEM ACCOUNT/GROUP"
+    return None
+
+
+def validate_hostname(host: str) -> str | None:
+    if not host:
+        return "HOSTNAME IS REQUIRED"
+    if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$", host):
+        return "HOSTNAME MUST CONTAIN ONLY LETTERS, DIGITS, OR HYPHENS"
+    return None
+
+
+def validate_password(pw: str) -> str | None:
+    if not pw:
+        return "PASSWORD CANNOT BE EMPTY"
+    if not all(32 <= ord(c) <= 126 for c in pw):
+        return "PASSWORD MUST USE ASCII CHARACTERS ONLY (NO EMOJIS)"
+    return None
+
+
+def emit(pct: int, msg: str) -> None:
+    print(f"PROGRESS:{pct}:{msg}", flush=True)
+
+
+def _assert_not_live(disk_or_part: str) -> None:
+    _, _, live_disk, _ = find_live_medium()
+    if live_disk and (disk_or_part == live_disk or disk_or_part.startswith(live_disk)):
+        raise RuntimeError(f"Safety block: {live_disk} is the active booted Live media!")
+
+
+def part_scan_free(disk: str) -> dict:
+    if os.geteuid() != 0:
+        raise RuntimeError("Root required for parted scan")
+    _assert_not_live(disk)
+    rc, out = run_out(["parted", "-m", "-s", disk, "unit", "MiB", "print", "free"])
+    gaps = []
+    label = "unknown"
+    no_table = "unrecognised disk label" in out.lower()
+    if no_table:
+        rc2, sz_out = run_out(["lsblk", "-bno", "SIZE", "-d", disk])
+        sz_mb = int(sz_out.splitlines()[0].strip()) // (1024 * 1024) if rc2 == 0 and sz_out.strip() else 0
+        if sz_mb > 64:
+            gaps.append({"start_mb": 1, "end_mb": max(2, sz_mb - 1), "size_mb": sz_mb - 2})
+        return {"disk": disk, "label": "none", "no_table": True, "gaps": gaps}
+    for line in out.splitlines():
+        parts_l = line.strip().rstrip(";").split(":")
+        if len(parts_l) >= 6 and parts_l[0] == disk:
+            label = parts_l[5]
+        elif len(parts_l) >= 5 and parts_l[4].lower() == "free":
+            s_mb = int(float(parts_l[1].replace("MiB", "").replace("MB", "")))
+            e_mb = int(float(parts_l[2].replace("MiB", "").replace("MB", "")))
+            sz_mb = int(float(parts_l[3].replace("MiB", "").replace("MB", "")))
+            if sz_mb >= 128:
+                gaps.append({"start_mb": max(1, s_mb), "end_mb": e_mb, "size_mb": sz_mb})
+    return {"disk": disk, "label": label, "no_table": False, "gaps": gaps}
+
+
+def part_create(disk: str, start_mb: int, end_mb: int, fstype: str) -> str:
+    if os.geteuid() != 0:
+        raise RuntimeError("Root required for partition creation")
+    _assert_not_live(disk)
+    if end_mb <= start_mb + 64:
+        raise RuntimeError("Partition size too small")
+    rc, out = run_out(["parted", "-m", "-s", disk, "unit", "MiB", "print"])
+    if "unrecognised disk label" in out.lower():
+        run_checked(["parted", "-s", disk, "mklabel", "gpt"])
+        _, out = run_out(["parted", "-m", "-s", disk, "unit", "MiB", "print"])
+    tbl = "gpt"
+    for line in out.splitlines():
+        cols = line.strip().rstrip(";").split(":")
+        if len(cols) >= 6 and cols[0] == disk:
+            tbl = cols[5]
+            break
+
+    before = set()
+    rc_b, ls_b = run_out(["lsblk", "-ln", "-o", "PATH", disk])
+    if rc_b == 0:
+        before = {x.strip() for x in ls_b.splitlines() if x.strip()}
+
+    p_kind = "ESP" if (tbl == "gpt" and fstype == "fat32") else ("MYOS" if tbl == "gpt" else "primary")
+    cmd = ["parted", "-s", disk, "mkpart", p_kind, fstype, f"{start_mb}MiB", f"{end_mb}MiB"]
+    run_checked(cmd)
+    run_out(["partprobe", disk])
+    run_out(["udevadm", "settle", "--timeout=10"])
+
+    new_dev = ""
+    for _ in range(25):
+        rc_a, ls_a = run_out(["lsblk", "-ln", "-o", "PATH", disk])
+        if rc_a == 0:
+            after = {x.strip() for x in ls_a.splitlines() if x.strip()}
+            diff = sorted(after - before)
+            if diff:
+                new_dev = diff[-1]
+                break
+        time.sleep(0.25)
+    if not new_dev:
+        raise RuntimeError("New partition created in table, but kernel device did not appear")
+
+    num_m = re.search(r"(\d+)$", new_dev)
+    if fstype == "fat32" and num_m:
+        if tbl == "gpt":
+            run_out(["parted", "-s", disk, "set", num_m.group(1), "esp", "on"])
+        run_checked(["mkfs.vfat", "-F", "32", "-n", "EFI", new_dev])
+    else:
+        run_checked(["mkfs.ext4", "-F", "-L", "MYOS", new_dev])
+    return new_dev
+
+
+def part_delete(part: str) -> None:
+    if os.geteuid() != 0:
+        raise RuntimeError("Root required for partition deletion")
+    _assert_not_live(part)
+    rc_pk, pk = run_out(["lsblk", "-no", "PKNAME", part])
+    if rc_pk != 0 or not pk.strip():
+        raise RuntimeError(f"Could not determine parent disk for {part}")
+    disk = f"/dev/{pk.strip()}"
+    _assert_not_live(disk)
+    num_m = re.search(r"(\d+)$", part)
+    if not num_m:
+        raise RuntimeError(f"Invalid partition number in {part}")
+    unmount_device_tree(part)
+    run_checked(["parted", "-s", disk, "rm", num_m.group(1)])
+    run_out(["partprobe", disk])
+    run_out(["udevadm", "settle", "--timeout=10"])
+
+
+def part_usage_info(part: str) -> dict:
+    if os.geteuid() != 0:
+        raise RuntimeError("Root required for partition inspection")
+    rc_pk, pk = run_out(["lsblk", "-no", "PKNAME,FSTYPE", part])
+    pk_toks = pk.strip().split() if rc_pk == 0 else []
+    disk = f"/dev/{pk_toks[0]}" if pk_toks else ""
+    fstype = pk_toks[1].lower() if len(pk_toks) > 1 else ""
+    num_m = re.search(r"(\d+)$", part)
+    if not disk or not num_m:
+        raise RuntimeError(f"Invalid partition target: {part}")
+    num_s = num_m.group(1)
+
+    rc_p, out_p = run_out(["parted", "-m", "-s", disk, "unit", "MiB", "print"])
+    start_mb = end_mb = total_mb = 0
+    for line in out_p.splitlines() if rc_p == 0 else []:
+        cols = line.strip().rstrip(";").split(":")
+        if len(cols) >= 5 and cols[0] == num_s:
+            start_mb = int(float(cols[1].replace("MiB", "").replace("MB", "")))
+            end_mb = int(float(cols[2].replace("MiB", "").replace("MB", "")))
+            total_mb = int(float(cols[3].replace("MiB", "").replace("MB", "")))
+            break
+    if total_mb <= 0:
+        rc_sz, sz_o = run_out(["lsblk", "-bno", "SIZE", "-d", part])
+        total_mb = int(sz_o.splitlines()[0].strip()) // (1024 * 1024) if rc_sz == 0 and sz_o.strip() else 0
+
+    used_mb = 0
+    min_mb = 512
+    if fstype in ("ext2", "ext3", "ext4"):
+        blk_sz = 4096
+        rc_d, out_d = run_out(["dumpe2fs", "-h", part])
+        if rc_d == 0:
+            bc = fc = 0
+            for ln in out_d.splitlines():
+                if ln.startswith("Block count:"):
+                    bc = int(ln.split(":", 1)[1].strip())
+                elif ln.startswith("Free blocks:"):
+                    fc = int(ln.split(":", 1)[1].strip())
+                elif ln.startswith("Block size:"):
+                    blk_sz = int(ln.split(":", 1)[1].strip())
+            if bc > 0:
+                used_mb = max(64, int(((bc - fc) * blk_sz) / (1024 * 1024)))
+        rc_m, out_m = run_out(["resize2fs", "-P", part])
+        if rc_m == 0:
+            m = re.search(r"Estimated minimum size of the filesystem:\s*(\d+)", out_m)
+            if m:
+                r_mb = int((int(m.group(1)) * blk_sz) / (1024 * 1024))
+                min_mb = max(min_mb, used_mb + 128, r_mb + 64)
+            else:
+                min_mb = max(min_mb, used_mb + 128)
+        else:
+            min_mb = max(min_mb, used_mb + 128)
+    elif fstype == "ntfs":
+        rc_n, out_n = run_out(["ntfsresize", "--info", "-f", part])
+        if rc_n == 0:
+            m = re.search(r"resize at\s+(\d+)\s+bytes", out_n)
+            if m:
+                u_mb = int(int(m.group(1)) / (1024 * 1024))
+                used_mb = max(64, u_mb)
+                min_mb = max(min_mb, u_mb + 256)
+    else:
+        raise RuntimeError(f"Shrink supports ext2/ext3/ext4 or ntfs (found: {fstype or 'unknown'})")
+
+    min_mb = min(max(512, min_mb), max(512, total_mb - 64))
+    return {
+        "part": part,
+        "disk": disk,
+        "num": num_s,
+        "fstype": fstype,
+        "start_mb": start_mb,
+        "end_mb": end_mb,
+        "total_mb": total_mb,
+        "used_mb": used_mb or max(64, min_mb - 256),
+        "min_mb": min_mb,
+    }
+
+
+def part_shrink(part: str, new_size_mb: int) -> dict:
+    if os.geteuid() != 0:
+        raise RuntimeError("Root required for partition shrink")
+    _assert_not_live(part)
+    info = part_usage_info(part)
+    _assert_not_live(info["disk"])
+    if new_size_mb < info["min_mb"]:
+        raise RuntimeError(f"Target size {new_size_mb} MB is below minimum safe size {info['min_mb']} MB")
+    if new_size_mb >= info["total_mb"] - 128:
+        raise RuntimeError("Target size must leave at least 128 MB to split")
+
+    unmount_device_tree(part)
+    fstype = info["fstype"]
+    if fstype in ("ext2", "ext3", "ext4"):
+        rc_c, out_c = run_out(["e2fsck", "-f", "-y", part])
+        if rc_c >= 4:
+            raise RuntimeError(f"Filesystem check failed ({rc_c}): {out_c}")
+        run_checked(["resize2fs", part, f"{new_size_mb}M"])
+    elif fstype == "ntfs":
+        run_checked(["ntfsresize", "-f", "-s", f"{new_size_mb}M", part])
+
+    new_end_mb = info["start_mb"] + new_size_mb
+    rc_r, out_r = run_out(["parted", "-s", info["disk"], "resizepart", info["num"], f"{new_end_mb}MiB"])
+    if rc_r != 0 or "continue" in out_r.lower():
+        run_checked(["parted", "---pretend-input-tty", info["disk"], "resizepart", info["num"], f"{new_end_mb}MiB"], stdin_text="Yes\n")
+
+    run_out(["partprobe", info["disk"]])
+    run_out(["udevadm", "settle", "--timeout=10"])
+    return {"part": part, "new_size_mb": new_size_mb, "freed_mb": max(0, info["total_mb"] - new_size_mb)}
+
+
+def run_checked(cmd: list[str], stdin_text: str | None = None) -> str:
+    print(f"$ {' '.join(cmd)}", flush=True)
+    res = subprocess.run(cmd, input=stdin_text, capture_output=True, text=True, check=False)
+    if res.stdout:
+        for line in res.stdout.strip().splitlines():
+            print(f"  {line}", flush=True)
+    if res.stderr:
+        for line in res.stderr.strip().splitlines():
+            print(f"  [stderr] {line}", flush=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"Command failed ({res.returncode}): {' '.join(cmd)}\n{res.stderr.strip()}")
+    return (res.stdout or "").strip()
+
+
+def unmount_device_tree(disk_or_part: str) -> None:
+    rc, out = run_out(["lsblk", "-ln", "-o", "PATH", disk_or_part])
+    nodes = [line.strip() for line in out.splitlines() if line.strip()] if rc == 0 else [disk_or_part]
+    for node in reversed(nodes):
+        run_out(["swapoff", node])
+        for _ in range(3):
+            r, mnt = run_out(["findmnt", "-rn", "-o", "TARGET", node])
+            if r != 0 or not mnt:
+                break
+            run_out(["umount", "-l", node])
+
+
+def install_backend(cfg: dict) -> None:
+    if os.geteuid() != 0:
+        raise RuntimeError("Installer backend requires root privileges")
+
+    medium_dir, squashfs_path, live_disk, _ = find_live_medium()
+    if not medium_dir or not squashfs_path:
+        raise RuntimeError("Live USB/ISO medium (/run/live/medium/live/filesystem.squashfs) not found")
+
+    mode = cfg["mode"]
+    target_disk = cfg.get("target_disk") or ""
+    target_part = cfg.get("target_part") or ""
+    efi_part = cfg.get("efi_part") or ""
+    username = cfg["username"]
+    password = cfg["password"]
+    hostname = cfg["hostname"]
+    timezone = cfg.get("timezone", "UTC")
+    boot_auth = bool(cfg.get("boot_auth", True))
+    active_style = cfg.get("style", DEFAULT_STYLE)
+    active_dock = cfg.get("dock", "bottom")
+
+    pw_err = validate_password(password)
+    if pw_err:
+        raise RuntimeError(pw_err)
+
+    if live_disk and (target_disk == live_disk or target_part.startswith(live_disk)):
+        raise RuntimeError(f"Safety block: {live_disk} is the active booted Live USB media!")
+
+    vmlinuz_src = os.path.join(medium_dir, "live", "vmlinuz")
+    initrd_src = os.path.join(medium_dir, "live", "initrd.img")
+    for req in (vmlinuz_src, initrd_src, squashfs_path):
+        if not os.path.isfile(req):
+            raise RuntimeError(f"Missing live boot image file: {req}")
+
+    # Clean up any stale target mount before starting
+    run_out(["umount", "-R", TARGET_MNT])
+    os.makedirs(TARGET_MNT, exist_ok=True)
+
+    mounted: list[str] = []
+    try:
+        if mode == "erase_disk":
+            if not target_disk or not os.path.exists(target_disk):
+                raise RuntimeError(f"Missing target disk: {target_disk}")
+            emit(5, f"Unmounting active partitions on {target_disk}...")
+            unmount_device_tree(target_disk)
+            run_out(["wipefs", "-a", target_disk])
+
+            emit(10, f"Creating GPT partition layout (BIOS_GRUB + EFI + EXT4) on {target_disk}...")
+            run_checked([
+                "parted", "-s", target_disk,
+                "mklabel", "gpt",
+                "mkpart", "bios", "1MiB", "2MiB",
+                "set", "1", "bios_grub", "on",
+                "mkpart", "ESP", "fat32", "2MiB", "258MiB",
+                "set", "2", "esp", "on",
+                "mkpart", "MYOS", "ext4", "258MiB", "100%",
+            ])
+            run_out(["partprobe", target_disk])
+            run_out(["udevadm", "settle", "--timeout=10"])
+
+            efi_part = part_path(target_disk, 2)
+            root_part = part_path(target_disk, 3)
+            for _ in range(25):
+                if os.path.exists(efi_part) and os.path.exists(root_part):
+                    break
+                time.sleep(0.3)
+            if not os.path.exists(root_part):
+                raise RuntimeError(f"Kernel did not register new partition {root_part}")
+
+            emit(15, f"Formatting EFI ({efi_part}) and root EXT4 ({root_part})...")
+            run_checked(["mkfs.vfat", "-F", "32", "-n", "EFI", efi_part])
+            run_checked(["mkfs.ext4", "-F", "-L", "MYOS", root_part])
+        elif mode == "partition":
+            root_part = target_part
+            if not root_part or not os.path.exists(root_part):
+                raise RuntimeError(f"Missing target partition: {root_part}")
+            rc_pk, pk = run_out(["lsblk", "-no", "PKNAME", root_part])
+            if rc_pk == 0 and pk.strip():
+                target_disk = f"/dev/{pk.strip()}"
+
+            emit(10, f"Formatting target partition {root_part} as EXT4...")
+            unmount_device_tree(root_part)
+            run_checked(["mkfs.ext4", "-F", "-L", "MYOS", root_part])
+
+            if efi_part == "AUTO":
+                efi_part = ""
+                if os.path.isdir("/sys/firmware/efi") and target_disk:
+                    _, _, efis = list_storage(live_disk)
+                    for e in efis:
+                        if e["disk"] == target_disk:
+                            efi_part = e["path"]
+                            break
+                    if not efi_part and efis:
+                        efi_part = efis[0]["path"]
+            if efi_part and os.path.exists(efi_part):
+                unmount_device_tree(efi_part)
+        else:
+            raise RuntimeError(f"Unsupported install mode: {mode}")
+
+        emit(20, f"Mounting {root_part} -> {TARGET_MNT}...")
+        run_checked(["mount", "-t", "ext4", root_part, TARGET_MNT])
+        mounted.append(TARGET_MNT)
+
+        if efi_part and os.path.exists(efi_part):
+            if mode == "partition":
+                run_out(["fsck.vfat", "-a", efi_part])
+            efi_mnt = os.path.join(TARGET_MNT, "boot", "efi")
+            os.makedirs(efi_mnt, exist_ok=True)
+            run_checked(["mount", "-t", "vfat", efi_part, efi_mnt])
+            mounted.append(efi_mnt)
+
+        emit(25, "Unpacking My-OS root filesystem (unsquashfs)...")
+        proc = subprocess.Popen(
+            ["unsquashfs", "-f", "-no-progress", "-d", TARGET_MNT, squashfs_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        pct = 26
+        while proc.poll() is None:
+            time.sleep(0.7)
+            pct = min(65, pct + 1)
+            emit(pct, f"Extracting system image to {root_part}...")
+        out_sq = proc.stdout.read() if proc.stdout else ""
+        if out_sq:
+            for line in out_sq.strip().splitlines():
+                print(f"  {line}", flush=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"unsquashfs failed ({proc.returncode})")
+
+        emit(67, "Mounting /dev, /proc, /sys, /run inside target chroot...")
+        for src_p, dst_rel, fstype, opt in (
+            ("/dev", "dev", None, "--bind"),
+            ("/dev/pts", "dev/pts", None, "--bind"),
+            ("proc", "proc", "proc", "-t"),
+            ("sysfs", "sys", "sysfs", "-t"),
+            ("tmpfs", "run", "tmpfs", "-t"),
+        ):
+            dst = os.path.join(TARGET_MNT, dst_rel)
+            os.makedirs(dst, exist_ok=True)
+            if opt == "--bind":
+                run_checked(["mount", "--bind", src_p, dst])
+            else:
+                run_checked(["mount", "-t", fstype, src_p, dst])
+            mounted.append(dst)
+
+        efivars = os.path.join(TARGET_MNT, "sys", "firmware", "efi", "efivars")
+        if os.path.isdir("/sys/firmware/efi/efivars") and os.path.isdir(efivars):
+            r_efi, _ = run_out(["mount", "-t", "efivarfs", "efivarfs", efivars])
+            if r_efi == 0:
+                mounted.append(efivars)
+
+        emit(69, "Installing Linux kernel and initramfs into /boot...")
+        mod_base = os.path.join(TARGET_MNT, "usr", "lib", "modules")
+        kvers = sorted(os.listdir(mod_base)) if os.path.isdir(mod_base) else []
+        kver = kvers[0] if kvers else platform.release()
+        boot_dir = os.path.join(TARGET_MNT, "boot")
+        os.makedirs(boot_dir, exist_ok=True)
+        shutil.copy2(vmlinuz_src, os.path.join(boot_dir, f"vmlinuz-{kver}"))
+        shutil.copy2(initrd_src, os.path.join(boot_dir, f"initrd.img-{kver}"))
+        os.chmod(os.path.join(boot_dir, f"vmlinuz-{kver}"), 0o644)
+        os.chmod(os.path.join(boot_dir, f"initrd.img-{kver}"), 0o644)
+
+        emit(74, "Writing /etc/fstab, hostname, timezone, and machine-id...")
+        rc_u, root_uuid = run_out(["blkid", "-s", "UUID", "-o", "value", root_part])
+        if rc_u != 0 or not root_uuid.strip():
+            root_uuid = run_checked(["blkid", "-p", "-s", "UUID", "-o", "value", root_part])
+        fstab_lines = [
+            "# /etc/fstab - My-OS persistent installation",
+            f"UUID={root_uuid.strip()}  /          ext4  defaults,noatime,errors=remount-ro  0  1",
+        ]
+        if efi_part and os.path.exists(efi_part):
+            rc_eu, efi_uuid = run_out(["blkid", "-s", "UUID", "-o", "value", efi_part])
+            if rc_eu != 0 or not efi_uuid.strip():
+                rc_eu, efi_uuid = run_out(["blkid", "-p", "-s", "UUID", "-o", "value", efi_part])
+            if rc_eu == 0 and efi_uuid.strip():
+                fstab_lines.append(
+                    f"UUID={efi_uuid.strip()}   /boot/efi  vfat  umask=0077                          0  2"
+                )
+        with open(os.path.join(TARGET_MNT, "etc", "fstab"), "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(fstab_lines) + "\n")
+
+        with open(os.path.join(TARGET_MNT, "etc", "hostname"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(hostname + "\n")
+        with open(os.path.join(TARGET_MNT, "etc", "hosts"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(f"127.0.0.1 localhost\n127.0.1.1 {hostname}\n")
+
+        tz_target = os.path.join(TARGET_MNT, "usr", "share", "zoneinfo", timezone)
+        if os.path.exists(tz_target):
+            with open(os.path.join(TARGET_MNT, "etc", "timezone"), "w", encoding="utf-8", newline="\n") as f:
+                f.write(timezone + "\n")
+            lt = os.path.join(TARGET_MNT, "etc", "localtime")
+            if os.path.lexists(lt):
+                os.unlink(lt)
+            os.symlink(f"/usr/share/zoneinfo/{timezone}", lt)
+
+        emit(78, f"Configuring account '{username}' and login settings...")
+        if username != "user":
+            run_checked(["chroot", TARGET_MNT, "usermod", "-l", username, "user"])
+            rc_gm, out_gm = run_out(["chroot", TARGET_MNT, "groupmod", "-n", username, "user"])
+            if rc_gm != 0:
+                print(f"  [note] groupmod skipped/non-fatal: {out_gm}", flush=True)
+            new_home_host = os.path.join(TARGET_MNT, "home", username)
+            if os.path.exists(new_home_host):
+                run_checked(["chroot", TARGET_MNT, "usermod", "-d", f"/home/{username}", username])
+            else:
+                run_checked(["chroot", TARGET_MNT, "usermod", "-d", f"/home/{username}", "-m", username])
+        run_checked(["chroot", TARGET_MNT, "chpasswd"], stdin_text=f"{username}:{password}\n")
+        run_checked(["chroot", TARGET_MNT, "usermod", "-aG", "sudo", username])
+
+        sudoers_file = os.path.join(TARGET_MNT, "etc", "sudoers.d", "myos")
+        os.makedirs(os.path.dirname(sudoers_file), exist_ok=True)
+        with open(sudoers_file, "w", encoding="utf-8", newline="\n") as f:
+            f.write("# Enforce password authentication for Terminal sudo\nDefaults timestamp_timeout=5\n%sudo ALL=(ALL:ALL) ALL\n")
+        os.chmod(sudoers_file, 0o440)
+
+        autologin_file = os.path.join(
+            TARGET_MNT, "etc", "systemd", "system", "getty@tty1.service.d", "autologin.conf"
+        )
+        os.makedirs(os.path.dirname(autologin_file), exist_ok=True)
+        with open(autologin_file, "w", encoding="utf-8", newline="\n") as f:
+            f.write(
+                "[Service]\n"
+                "ExecStart=\n"
+                f"ExecStart=-/sbin/agetty --autologin {username} --noclear %I $TERM\n"
+            )
+
+        user_cfg = os.path.join(TARGET_MNT, "home", username, ".config", "myos")
+        os.makedirs(user_cfg, exist_ok=True)
+        with open(os.path.join(user_cfg, "boot_auth"), "w", encoding="utf-8", newline="\n") as f:
+            f.write("on\n" if boot_auth else "off\n")
+        with open(os.path.join(user_cfg, ".pw_changed"), "w", encoding="utf-8", newline="\n") as f:
+            f.write("1\n")
+
+        for drel in ("", "usr", "usr/local", "usr/local/bin", "usr/local/lib"):
+            dp = os.path.join(TARGET_MNT, drel) if drel else TARGET_MNT
+            if os.path.exists(dp):
+                os.chmod(dp, 0o755)
+        bin_dir = os.path.join(TARGET_MNT, "usr", "local", "bin")
+        if os.path.isdir(bin_dir):
+            for fn in os.listdir(bin_dir):
+                fp = os.path.join(bin_dir, fn)
+                if fn.startswith("myos-") and os.path.isfile(fp):
+                    os.chmod(fp, 0o755)
+
+        rc_st, out_st = run_out([
+            "chroot", TARGET_MNT,
+            "/usr/bin/env", "-i",
+            f"HOME=/home/{username}",
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "DISPLAY=",
+            "/usr/bin/python3", "/usr/local/bin/myos-style", "apply", active_style, active_dock,
+        ])
+        if rc_st != 0:
+            print(f"  [note] myos-style note: {out_st}", flush=True)
+        run_checked(["chroot", TARGET_MNT, "chown", "-R", f"{username}:{username}", f"/home/{username}"])
+        home_dst = os.path.join(TARGET_MNT, "home", username)
+        if os.path.isdir(home_dst):
+            os.chmod(home_dst, 0o700)
+        with open(os.path.join(TARGET_MNT, "etc", "myos_primary_user"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(username + "\n")
+        os.chmod(os.path.join(TARGET_MNT, "etc", "myos_primary_user"), 0o644)
+
+        inst_desktop = os.path.join(TARGET_MNT, "usr", "share", "applications", "myos-install.desktop")
+        if os.path.exists(inst_desktop):
+            os.remove(inst_desktop)
+            run_out(["chroot", TARGET_MNT, "update-desktop-database", "/usr/share/applications"])
+
+        mach_id = os.path.join(TARGET_MNT, "etc", "machine-id")
+        if os.path.exists(mach_id):
+            os.remove(mach_id)
+        run_checked(["chroot", TARGET_MNT, "systemd-machine-id-setup"])
+
+        emit(84, "Preparing GRUB bootloader installation...")
+        efi_ok = False
+        bios_ok = False
+        if efi_part and os.path.exists(efi_part):
+            if os.path.isdir(os.path.join(TARGET_MNT, "usr", "lib", "grub", "x86_64-efi")):
+                run_checked([
+                    "chroot", TARGET_MNT,
+                    "grub-install", "--target=x86_64-efi",
+                    "--efi-directory=/boot/efi", "--bootloader-id=MYOS",
+                    "--removable", "--no-nvram", "--recheck",
+                ])
+                if os.path.isdir("/sys/firmware/efi"):
+                    run_out([
+                        "chroot", TARGET_MNT,
+                        "grub-install", "--target=x86_64-efi",
+                        "--efi-directory=/boot/efi", "--bootloader-id=MYOS", "--recheck",
+                    ])
+                efi_ok = True
+
+        if target_disk and os.path.isdir(os.path.join(TARGET_MNT, "usr", "lib", "grub", "i386-pc")):
+            if mode == "erase_disk" or not efi_ok:
+                rc_b, out_b = run_out([
+                    "chroot", TARGET_MNT,
+                    "grub-install", "--target=i386-pc", "--recheck", target_disk,
+                ])
+                if rc_b == 0:
+                    bios_ok = True
+                elif not efi_ok:
+                    raise RuntimeError(f"BIOS GRUB install failed: {out_b}")
+                else:
+                    print(f"  [note] BIOS MBR/GPT step skipped/non-fatal: {out_b}", flush=True)
+
+        if not efi_ok and not bios_ok:
+            raise RuntimeError("Neither UEFI nor BIOS GRUB bootloader could be installed!")
+
+        emit(96, "Generating /boot/grub/grub.cfg via update-grub...")
+        run_checked(["chroot", TARGET_MNT, "update-grub"])
+        grub_cfg = os.path.join(TARGET_MNT, "boot", "grub", "grub.cfg")
+        if not os.path.isfile(grub_cfg):
+            raise RuntimeError("Missing /boot/grub/grub.cfg after update-grub")
+
+        run_out(["sync"])
+        emit(100, "My-OS installation complete! You may remove USB media and reboot.")
+    finally:
+        for mnt in reversed(mounted):
+            run_out(["umount", "-l", mnt])
+
+
+def load_style() -> tuple[str, str, dict]:
+    home = os.path.expanduser("~")
+    cfg = os.path.join(home, ".config", "myos")
+    with open(STYLES_JSON, "r", encoding="utf-8") as f:
+        styles = json.load(f)
+    sname_p = os.path.join(cfg, "style")
+    sname = open(sname_p, encoding="utf-8").read().strip() if os.path.exists(sname_p) else DEFAULT_STYLE
+    if sname not in styles:
+        sname = DEFAULT_STYLE
+    dock_p = os.path.join(cfg, "dock")
+    dock = open(dock_p, encoding="utf-8").read().strip() if os.path.exists(dock_p) else "bottom"
+    if dock not in ("bottom", "autohide", "none"):
+        dock = "bottom"
+    return sname, dock, styles[sname]
+
+
+def run_gui() -> None:
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    sname, dock_mode, st = load_style()
+    medium_dir, squashfs_path, live_disk, live_src = find_live_medium()
+
+    class PopoverPicker(Gtk.Button):
+        """Crisp scrollable Neo-Brutalist selector using Gtk.Popover instead of buggy X11 ComboBox popups."""
+
+        def __init__(self, searchable: bool = False, width: int = 340, height: int = 210, on_change=None) -> None:
+            super().__init__(label="SELECT  [v]")
+            self.get_child().set_xalign(0.0)
+            self.items: list[tuple[str, str]] = []
+            self._active_id = ""
+            self._active_text = ""
+            self._on_change = on_change
+            self.popover = Gtk.Popover.new(self)
+            self.popover.set_position(Gtk.PositionType.BOTTOM)
+
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            outer.set_border_width(8)
+            if searchable:
+                self.search_ent = Gtk.Entry()
+                self.search_ent.set_placeholder_text("TYPE TO FILTER...")
+                self.search_ent.connect("changed", lambda *_: self._render())
+                outer.pack_start(self.search_ent, False, False, 0)
+            else:
+                self.search_ent = None
+
+            sc = Gtk.ScrolledWindow()
+            sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            sc.set_size_request(width, height)
+            self.list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            sc.add(self.list_box)
+            outer.pack_start(sc, True, True, 0)
+            outer.show_all()
+            self.popover.add(outer)
+            self.connect("clicked", self._on_click)
+
+        def _on_click(self, *_) -> None:
+            self._render()
+            self.popover.popup()
+            if self.search_ent:
+                self.search_ent.grab_focus()
+
+        def remove_all(self) -> None:
+            self.items.clear()
+            self._active_id = ""
+            self._active_text = ""
+            self.set_label("--  [v]")
+
+        def append(self, opt_id: str, label: str) -> None:
+            self.items.append((opt_id, label))
+
+        def append_text(self, label: str) -> None:
+            self.items.append((label, label))
+
+        def set_active(self, idx: int) -> None:
+            if 0 <= idx < len(self.items):
+                self._active_id, self._active_text = self.items[idx]
+                self.set_label(f"{self._active_text}  [v]")
+
+        def get_active_id(self) -> str:
+            return self._active_id
+
+        def get_active_text(self) -> str:
+            return self._active_text
+
+        def _render(self) -> None:
+            for ch in self.list_box.get_children():
+                self.list_box.remove(ch)
+            q = self.search_ent.get_text().strip().lower() if self.search_ent else ""
+            shown = 0
+            for opt_id, label in self.items:
+                if q and q not in label.lower() and q not in opt_id.lower():
+                    continue
+                b = Gtk.Button(label=label)
+                b.get_child().set_xalign(0.0)
+                if opt_id == self._active_id:
+                    b.get_style_context().add_class("btn-pri")
+                b.connect("clicked", lambda _b, oid=opt_id, lbl=label: self._pick(oid, lbl))
+                self.list_box.pack_start(b, False, False, 0)
+                shown += 1
+                if shown >= 120:
+                    break
+            self.list_box.show_all()
+
+        def _pick(self, opt_id: str, label: str) -> None:
+            self._active_id = opt_id
+            self._active_text = label
+            self.set_label(f"{label}  [v]")
+            self.popover.popdown()
+            if self._on_change:
+                self._on_change(opt_id)
+
+    class InstallerWindow(Gtk.Window):
+        def __init__(self) -> None:
+            super().__init__(title="MY-OS // INSTALLER")
+            apply_window_scale(self, 780, 560)
+            self.set_resizable(False)
+            self.set_position(Gtk.WindowPosition.CENTER)
+            self.connect("destroy", Gtk.main_quit)
+
+            self.disks: list[dict] = []
+            self.parts: list[dict] = []
+            self.efis: list[dict] = []
+            self.selected_disk_path: str = ""
+            self.selected_part_path: str = ""
+            self.disk_map_slices: list[dict] = []
+            self.page_idx = 0
+            self.installing = False
+            self.install_done = False
+
+            self.apply_css()
+
+            root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            root.get_style_context().add_class("frame")
+            self.add(root)
+
+            # Top header
+            hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            hdr.get_style_context().add_class("topbar")
+            self.hdr_title = Gtk.Label(label="MY-OS 1.0  //  STORAGE INSTALLER")
+            self.hdr_title.get_style_context().add_class("brand")
+            live_lbl = f"MEDIA OK ({live_disk or 'ISO'})" if squashfs_path else "NO LIVE MEDIA"
+            badge = Gtk.Label(label=live_lbl)
+            badge.get_style_context().add_class("badge" if squashfs_path else "badge-err")
+            hdr.pack_start(self.hdr_title, False, False, 0)
+            hdr.pack_end(badge, False, False, 0)
+            root.pack_start(hdr, False, False, 0)
+
+            # Stepper strip
+            steps_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+            steps_row.get_style_context().add_class("stepper")
+            self.step_labels: list[Gtk.Label] = []
+            for idx, title in enumerate(("01 ACCOUNT", "02 STORAGE", "03 REVIEW", "04 INSTALL")):
+                lbl = Gtk.Label(label=title)
+                lbl.set_hexpand(True)
+                lbl.get_style_context().add_class("step-item")
+                self.step_labels.append(lbl)
+                steps_row.pack_start(lbl, True, True, 0)
+            root.pack_start(steps_row, False, False, 0)
+
+            self.stack = Gtk.Stack()
+            self.stack.set_transition_type(Gtk.StackTransitionType.NONE)
+            root.pack_start(self.stack, True, True, 0)
+
+            self.stack.add_named(self.build_page_account(), "p0")
+            self.stack.add_named(self.build_page_storage(), "p1")
+            self.stack.add_named(self.build_page_review(), "p2")
+            self.stack.add_named(self.build_page_install(), "p3")
+
+            # Footer navigation bar
+            foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            foot.get_style_context().add_class("footer")
+            self.err_lbl = Gtk.Label(label="", xalign=0)
+            self.err_lbl.get_style_context().add_class("err")
+            self.btn_back = Gtk.Button(label="BACK")
+            self.btn_back.connect("clicked", self.on_back)
+            self.btn_next = Gtk.Button(label="NEXT STEP")
+            self.btn_next.get_style_context().add_class("btn-pri")
+            self.btn_next.connect("clicked", self.on_next)
+            foot.pack_start(self.err_lbl, True, True, 0)
+            foot.pack_end(self.btn_next, False, False, 0)
+            foot.pack_end(self.btn_back, False, False, 0)
+            root.pack_end(foot, False, False, 0)
+
+            self.refresh_disks()
+            self.go_page(0)
+            self.show_all()
+
+        def apply_css(self) -> None:
+            css = f"""
+            window {{ background: {st['bg']}; color: {st['ink']}; font-family: 'Inter', sans-serif; }}
+            .frame {{ border: 2px solid {st['ink']}; background: {st['surface']}; }}
+            .topbar {{ background: {st['ink']}; padding: 10px 16px; }}
+            .brand {{ font-family: 'JetBrains Mono', monospace; font-weight: 800; font-size: 13px; color: {st['surface']}; letter-spacing: 1px; }}
+            .badge {{ font-family: 'JetBrains Mono', monospace; font-weight: 800; font-size: 10px; background: {st['accent']}; color: #121212; padding: 3px 8px; }}
+            .badge-err {{ font-family: 'JetBrains Mono', monospace; font-weight: 800; font-size: 10px; background: {st['primary']}; color: #FFFFFF; padding: 3px 8px; }}
+            .stepper {{ border-bottom: 2px solid {st['ink']}; background: {st['stone']}; }}
+            .step-item {{ font-family: 'JetBrains Mono', monospace; font-weight: 700; font-size: 11px; padding: 8px 6px; color: {st['muted']}; border-right: 1px solid {st['ink']}; }}
+            .step-active {{ background: {st['accent']}; color: #121212; font-weight: 800; }}
+            .step-done {{ background: {st['ok']}; color: #FFFFFF; font-weight: 800; }}
+            .page {{ padding: 16px 20px; background: {st['surface']}; }}
+            .sec-title {{ font-family: 'JetBrains Mono', monospace; font-weight: 800; font-size: 12px; color: {st['ink']}; letter-spacing: 0.6px; }}
+            .mono {{ font-family: 'JetBrains Mono', monospace; font-size: 11px; }}
+            .muted {{ font-family: 'JetBrains Mono', monospace; font-size: 10px; color: {st['muted']}; }}
+            .card {{ background: {st['bg']}; border: 2px solid {st['ink']}; padding: 10px 12px; }}
+            .warn-box {{ background: {st['primary']}; color: #FFFFFF; border: 2px solid {st['ink']}; padding: 10px 12px; font-family: 'JetBrains Mono', monospace; font-weight: 800; font-size: 11px; }}
+            .err {{ font-family: 'JetBrains Mono', monospace; font-weight: 700; font-size: 11px; color: {st['primary']}; }}
+            .footer {{ border-top: 2px solid {st['ink']}; background: {st['stone']}; padding: 10px 16px; }}
+            entry, popover entry {{ border-radius: 0px; border: 2px solid {st['ink']}; background: {st['bg']}; color: {st['ink']}; padding: 6px 8px; font-family: 'JetBrains Mono', monospace; font-size: 12px; }}
+            popover {{ background: {st['surface']}; border: 2px solid {st['ink']}; border-radius: 0px; }}
+            button {{ border-radius: 0px; border: 2px solid {st['ink']}; background: {st['surface']}; color: {st['ink']}; padding: 7px 14px; font-family: 'JetBrains Mono', monospace; font-weight: 800; font-size: 11px; }}
+            button:hover {{ background: {st['accent']}; color: #121212; }}
+            .btn-pri {{ background: {st['primary']}; color: #FFFFFF; }}
+            .btn-pri:hover {{ background: {st['ink']}; color: {st['surface']}; }}
+            progressbar trough {{ border-radius: 0px; border: 2px solid {st['ink']}; background: {st['bg']}; min-height: 18px; }}
+            progressbar progress {{ border-radius: 0px; background: {st['ok']}; }}
+            textview, textview text {{ font-family: 'JetBrains Mono', monospace; font-size: 10.5px; background: {st['bg']}; color: {st['ink']}; }}
+            """
+            prov = Gtk.CssProvider()
+            prov.load_from_data(scale_css(css).encode("utf-8"))
+            Gtk.StyleContext.add_provider_for_screen(
+                Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+        def build_page_account(self) -> Gtk.Widget:
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            box.get_style_context().add_class("page")
+
+            h = Gtk.Label(label="01 // ACCOUNT & SYSTEM IDENTITY", xalign=0)
+            h.get_style_context().add_class("sec-title")
+            box.pack_start(h, False, False, 0)
+
+            grid = Gtk.Grid(column_spacing=14, row_spacing=10)
+            self.ent_user = Gtk.Entry(text="user")
+            self.ent_host = Gtk.Entry(text="my-os")
+            self.ent_pw = Gtk.Entry()
+            self.ent_pw.set_visibility(False)
+            self.ent_pw.set_input_hints(Gtk.InputHints.NO_EMOJI)
+            self.ent_pw.connect("insert-text", self._on_pw_insert_text)
+            self.ent_pw.set_placeholder_text("Set ASCII login password")
+            self.ent_pw2 = Gtk.Entry()
+            self.ent_pw2.set_visibility(False)
+            self.ent_pw2.set_input_hints(Gtk.InputHints.NO_EMOJI)
+            self.ent_pw2.connect("insert-text", self._on_pw_insert_text)
+            self.ent_pw2.set_placeholder_text("Confirm password")
+
+            self.tz_combo = PopoverPicker(searchable=True, width=360, height=220)
+            tzs = list_timezones()
+            for tz in tzs:
+                self.tz_combo.append_text(tz)
+            self.tz_combo.set_active(0)
+
+            rows = [
+                ("USERNAME (EDITABLE)", self.ent_user),
+                ("HOSTNAME (PC NAME)", self.ent_host),
+                ("PASSWORD", self.ent_pw),
+                ("CONFIRM", self.ent_pw2),
+                ("TIMEZONE", self.tz_combo),
+            ]
+            for r, (label_txt, widget) in enumerate(rows):
+                lbl = Gtk.Label(label=label_txt, xalign=0)
+                lbl.get_style_context().add_class("sec-title")
+                widget.set_hexpand(True)
+                grid.attach(lbl, 0, r, 1, 1)
+                grid.attach(widget, 1, r, 1, 1)
+
+            box.pack_start(grid, False, False, 4)
+
+            self.chk_boot_auth = Gtk.CheckButton(
+                label="REQUIRE PASSWORD ON BOOT (MY-OS NEO-BRUTALIST LOGIN SCREEN)"
+            )
+            self.chk_boot_auth.set_active(True)
+            self.chk_boot_auth.get_style_context().add_class("mono")
+            box.pack_start(self.chk_boot_auth, False, False, 4)
+
+            note = Gtk.Label(
+                label="USERNAME USES LOWERCASE (a-z, 0-9, -, _) AND CAN ALSO BE CHANGED LATER IN SETTINGS.",
+                xalign=0,
+            )
+            note.get_style_context().add_class("muted")
+            box.pack_end(note, False, False, 0)
+            return box
+
+        def build_page_storage(self) -> Gtk.Widget:
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            box.get_style_context().add_class("page")
+
+            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            h = Gtk.Label(label="02 // WHERE TO INSTALL MY-OS", xalign=0)
+            h.get_style_context().add_class("sec-title")
+            ref_btn = Gtk.Button(label="REFRESH")
+            ref_btn.connect("clicked", lambda *_: self.refresh_disks())
+            cfd_btn = Gtk.Button(label="CFDISK")
+            cfd_btn.connect("clicked", self.on_cfdisk)
+            top.pack_start(h, True, True, 0)
+            top.pack_end(cfd_btn, False, False, 0)
+            top.pack_end(ref_btn, False, False, 0)
+            box.pack_start(top, False, False, 0)
+
+            drv_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            dlbl = Gtk.Label(label="DRIVE:", xalign=0)
+            dlbl.get_style_context().add_class("sec-title")
+            self.drive_picker = PopoverPicker(searchable=False, width=420, height=160, on_change=self.on_drive_changed)
+            drv_row.pack_start(dlbl, False, False, 0)
+            drv_row.pack_start(self.drive_picker, True, True, 0)
+            box.pack_start(drv_row, False, False, 0)
+
+            mode_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.rb_erase = Gtk.RadioButton.new_with_label(None, "USE ENTIRE DRIVE (AUTOMATIC)")
+            self.rb_part = Gtk.RadioButton.new_with_label_from_widget(
+                self.rb_erase, "CUSTOM PARTITIONS (SPLIT / KEEP DATA)"
+            )
+            self.rb_erase.connect("toggled", self.on_mode_toggled)
+            mode_row.pack_start(self.rb_erase, True, True, 0)
+            mode_row.pack_start(self.rb_part, True, True, 0)
+            box.pack_start(mode_row, False, False, 0)
+
+            self.disk_map = Gtk.DrawingArea()
+            self.disk_map.set_size_request(-1, 52)
+            self.disk_map.connect("draw", self.on_draw_disk_map)
+            box.pack_start(self.disk_map, False, False, 0)
+
+            self.mode_hint = Gtk.Label(label="", xalign=0)
+            self.mode_hint.get_style_context().add_class("muted")
+            box.pack_start(self.mode_hint, False, False, 0)
+
+            scr = Gtk.ScrolledWindow()
+            scr.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            scr.set_vexpand(True)
+            self.storage_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            scr.add(self.storage_box)
+            box.pack_start(scr, True, True, 0)
+
+            self.efi_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.efi_row.set_no_show_all(True)
+            el = Gtk.Label(label="BOOT (EFI):", xalign=0)
+            el.get_style_context().add_class("sec-title")
+            self.efi_combo = PopoverPicker(searchable=False, width=320, height=150)
+            self.auto_efi_btn = Gtk.Button(label="+ AUTO 256MB EFI")
+            self.auto_efi_btn.set_no_show_all(True)
+            self.auto_efi_btn.get_style_context().add_class("btn-pri")
+            self.auto_efi_btn.connect("clicked", self.on_auto_create_efi)
+            self.efi_row.pack_start(el, False, False, 0)
+            self.efi_row.pack_start(self.efi_combo, True, True, 0)
+            self.efi_row.pack_end(self.auto_efi_btn, False, False, 0)
+            el.show()
+            self.efi_combo.show()
+            box.pack_start(self.efi_row, False, False, 0)
+
+            return box
+
+        def build_page_review(self) -> Gtk.Widget:
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            box.get_style_context().add_class("page")
+
+            h = Gtk.Label(label="03 // REVIEW & DESTRUCTIVE CONFIRMATION", xalign=0)
+            h.get_style_context().add_class("sec-title")
+            box.pack_start(h, False, False, 0)
+
+            self.summary_lbl = Gtk.Label(label="", xalign=0, yalign=0)
+            self.summary_lbl.get_style_context().add_class("card")
+            self.summary_lbl.get_style_context().add_class("mono")
+            box.pack_start(self.summary_lbl, True, True, 0)
+
+            self.warn_lbl = Gtk.Label(label="", xalign=0)
+            self.warn_lbl.set_line_wrap(True)
+            self.warn_lbl.get_style_context().add_class("warn-box")
+            box.pack_start(self.warn_lbl, False, False, 2)
+
+            self.chk_confirm = Gtk.CheckButton(label="I CONFIRM FORMATTING THE TARGET STORAGE ABOVE")
+            self.chk_confirm.get_style_context().add_class("mono")
+            self.chk_confirm.connect("toggled", lambda *_: self.sync_nav())
+            box.pack_start(self.chk_confirm, False, False, 2)
+            return box
+
+        def build_page_install(self) -> Gtk.Widget:
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            box.get_style_context().add_class("page")
+
+            self.inst_status = Gtk.Label(label="READY TO INSTALL...", xalign=0)
+            self.inst_status.get_style_context().add_class("sec-title")
+            self.pbar = Gtk.ProgressBar()
+            self.pbar.set_show_text(True)
+
+            scr = Gtk.ScrolledWindow()
+            scr.set_vexpand(True)
+            self.log_tv = Gtk.TextView()
+            self.log_tv.set_editable(False)
+            self.log_tv.set_cursor_visible(False)
+            self.log_tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+            scr.add(self.log_tv)
+
+            act = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            self.btn_reboot = Gtk.Button(label="REBOOT NOW")
+            self.btn_reboot.get_style_context().add_class("btn-pri")
+            self.btn_reboot.set_sensitive(False)
+            self.btn_reboot.connect("clicked", lambda *_: subprocess.Popen(["systemctl", "reboot"]))
+            self.btn_close = Gtk.Button(label="CLOSE INSTALLER")
+            self.btn_close.set_sensitive(False)
+            self.btn_close.connect("clicked", lambda *_: Gtk.main_quit())
+            act.pack_end(self.btn_reboot, False, False, 0)
+            act.pack_end(self.btn_close, False, False, 0)
+
+            box.pack_start(self.inst_status, False, False, 0)
+            box.pack_start(self.pbar, False, False, 0)
+            box.pack_start(scr, True, True, 0)
+            box.pack_end(act, False, False, 0)
+            return box
+
+        def refresh_disks(self) -> None:
+            self.disks, self.parts, self.efis = list_storage(live_disk)
+            self.drive_picker.remove_all()
+            sel_i = 0
+            for idx, d in enumerate(self.disks):
+                self.drive_picker.append(d["path"], f"{d['path']}  —  {fmt_bytes(d['size'])}  ({d['tran']} {d['model']})")
+                if d["path"] == self.selected_disk_path:
+                    sel_i = idx
+            if self.disks:
+                self.drive_picker.set_active(sel_i)
+                self.selected_disk_path = self.disks[sel_i]["path"]
+            else:
+                self.selected_disk_path = ""
+            self.populate_storage_list()
+
+        def on_drive_changed(self, disk_path: str) -> None:
+            self.selected_disk_path = disk_path
+            self.selected_part_path = ""
+            self.populate_storage_list()
+
+        def _active_disk(self) -> dict | None:
+            for d in self.disks:
+                if d["path"] == self.selected_disk_path:
+                    return d
+            return self.disks[0] if self.disks else None
+
+        def _hex_rgb(self, hx: str) -> tuple[float, float, float]:
+            hx = hx.lstrip("#")
+            return tuple(int(hx[i:i+2], 16) / 255.0 for i in (0, 2, 4))
+
+        def on_draw_disk_map(self, area: Gtk.DrawingArea, cr) -> bool:
+            alloc = area.get_allocation()
+            w, h = alloc.width, alloc.height
+            d = self._active_disk()
+            cr.set_source_rgb(*self._hex_rgb(st["bg"]))
+            cr.rectangle(0, 0, w, h)
+            cr.fill()
+            cr.set_source_rgb(*self._hex_rgb(st["ink"]))
+            cr.set_line_width(2)
+            cr.rectangle(1, 1, w - 2, h - 2)
+            cr.stroke()
+            if not d:
+                return False
+
+            if self.rb_erase.get_active():
+                blocks = [
+                    ("BOOT (256M)", 0.08, self._hex_rgb(st["ok"]), "#FFFFFF"),
+                    (f"MY-OS SYSTEM ({fmt_bytes(d['size'])})", 0.92, self._hex_rgb(st["accent"]), "#121212"),
+                ]
+            else:
+                tot = max(1, sum(max(256, s.get("size_mb", 256)) for s in self.disk_map_slices))
+                blocks = []
+                for s in self.disk_map_slices:
+                    frac = max(256, s.get("size_mb", 256)) / tot
+                    if s["kind"] == "free":
+                        lbl = f"FREE {fmt_bytes(s['size'])}"
+                        bg_c, fg_c = self._hex_rgb(st["stone"]), st["ink"]
+                    elif s.get("path") == self.selected_part_path:
+                        lbl = f"MY-OS: {os.path.basename(s['path'])} ({fmt_bytes(s['size'])})"
+                        bg_c, fg_c = self._hex_rgb(st["accent"]), "#121212"
+                    elif s.get("is_esp"):
+                        lbl = f"EFI {fmt_bytes(s['size'])}"
+                        bg_c, fg_c = self._hex_rgb(st["ok"]), "#FFFFFF"
+                    else:
+                        lbl = f"{os.path.basename(s['path'])} ({s.get('fstype', '?')})"
+                        bg_c, fg_c = self._hex_rgb(st["secondary"]), "#FFFFFF"
+                    blocks.append((lbl, frac, bg_c, fg_c))
+
+            x = 3.0
+            inner_w = max(10.0, w - 6.0)
+            for idx, (lbl, frac, bg_c, fg_c) in enumerate(blocks):
+                bw = (inner_w - (x - 3.0)) if idx == len(blocks) - 1 else max(28.0, inner_w * frac)
+                cr.set_source_rgb(*bg_c)
+                cr.rectangle(x, 3, max(4.0, bw - 2), h - 6)
+                cr.fill()
+                cr.set_source_rgb(*self._hex_rgb(st["ink"]))
+                cr.set_line_width(1.5)
+                cr.rectangle(x, 3, max(4.0, bw - 2), h - 6)
+                cr.stroke()
+                if bw > 54:
+                    cr.set_source_rgb(*self._hex_rgb(fg_c))
+                    cr.select_font_face("JetBrains Mono", 0, 1)
+                    cr.set_font_size(10)
+                    cr.move_to(x + 6, h / 2 + 4)
+                    cr.show_text(lbl[:max(4, int(bw // 7))])
+                x += bw
+            return False
+
+        def populate_storage_list(self) -> None:
+            for ch in self.storage_box.get_children():
+                self.storage_box.remove(ch)
+
+            d = self._active_disk()
+            if not d:
+                self.disk_map_slices = []
+                self.efi_row.set_visible(False)
+                self.mode_hint.set_text("")
+                lbl = Gtk.Label(label="NO ELIGIBLE TARGET DRIVES (>= 2 GiB) DETECTED", xalign=0)
+                lbl.get_style_context().add_class("err")
+                self.storage_box.pack_start(lbl, False, False, 4)
+                self.storage_box.show_all()
+                self.disk_map.queue_draw()
+                return
+
+            timeline, gaps = disk_layout_sysfs(d)
+            self.disk_map_slices = timeline
+
+            if self.rb_erase.get_active():
+                self.efi_row.set_visible(False)
+                self.mode_hint.set_text("AUTOMATIC: Wipes selected drive completely and creates Boot + My-OS partitions.")
+                card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+                card.get_style_context().add_class("card")
+                t1 = Gtk.Label(label=f"READY TO INSTALL ON FULL DRIVE: {d['path']} ({fmt_bytes(d['size'])})", xalign=0)
+                t1.get_style_context().add_class("sec-title")
+                t2 = Gtk.Label(
+                    label=f"Model: {d['model']} ({d['tran']})\n"
+                          "Layout: 256 MB EFI Boot + Full Remaining Space for My-OS (EXT4)\n"
+                          "All existing partitions on this drive will be replaced automatically.",
+                    xalign=0,
+                )
+                t2.get_style_context().add_class("mono")
+                card.pack_start(t1, False, False, 0)
+                card.pack_start(t2, False, False, 0)
+                self.storage_box.pack_start(card, False, False, 0)
+            else:
+                self.efi_row.set_visible(True)
+                self.mode_hint.set_text("SAFE SPLIT: Click [SHRINK / SPLIT] on a data partition -> [+ CREATE PARTITION] -> select new MYOS partition.")
+                disk_parts = [s for s in timeline if s["kind"] == "part" and s["size"] >= 2000 * 1024**2 and not s.get("is_esp")]
+                valid_paths = {p["path"] for p in disk_parts}
+                if self.selected_part_path not in valid_paths:
+                    # Only auto-select an already labeled MYOS partition; never auto-target existing data/other-OS partitions
+                    myos_parts = [p["path"] for p in disk_parts if (p.get("label") or "").upper() == "MYOS"]
+                    self.selected_part_path = myos_parts[0] if myos_parts else ""
+
+                self.efi_combo.remove_all()
+                self.efi_combo.append("AUTO", "Automatic (use existing EFI on same drive / BIOS MBR)")
+                for e in self.efis:
+                    self.efi_combo.append(e["path"], f"{e['path']}  ({fmt_bytes(e['size'])}, EFI)")
+                self.efi_combo.set_active(0)
+                has_same_efi = any(e["disk"] == d["path"] for e in self.efis)
+                need_efi = os.path.isdir("/sys/firmware/efi") and not has_same_efi and any(g["size_mb"] >= 300 for g in gaps)
+                self.auto_efi_btn.set_visible(need_efi)
+
+                for sl in timeline:
+                    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                    row.get_style_context().add_class("card")
+                    if sl["kind"] == "free":
+                        lbl = Gtk.Label(label=f"FREE SPACE (UNALLOCATED)  |  {fmt_bytes(sl['size'])}", xalign=0)
+                        lbl.get_style_context().add_class("mono")
+                        add_b = Gtk.Button(label="+ CREATE PARTITION")
+                        add_b.get_style_context().add_class("btn-pri")
+                        add_b.connect("clicked", lambda _b, g=sl: self.on_create_in_gap(d, g))
+                        row.pack_start(lbl, True, True, 0)
+                        row.pack_end(add_b, False, False, 0)
+                    else:
+                        is_sel = sl["path"] == self.selected_part_path
+                        fst = (sl.get("fstype") or "").lower()
+                        kind_tag = "EFI BOOT" if sl.get("is_esp") else (fst.upper() if fst else "DATA")
+                        name_tag = f" ({sl['label']})" if sl.get("label") else ""
+                        lbl = Gtk.Label(
+                            label=f"{sl['path']}  |  {fmt_bytes(sl['size'])}  |  {kind_tag}{name_tag}",
+                            xalign=0,
+                        )
+                        lbl.get_style_context().add_class("mono")
+                        row.pack_start(lbl, True, True, 0)
+
+                        if not sl.get("is_esp") and sl["size"] >= 2000 * 1024**2:
+                            use_b = Gtk.Button(label="MY-OS TARGET ✓" if is_sel else "INSTALL HERE")
+                            if is_sel:
+                                use_b.get_style_context().add_class("step-done")
+                            use_b.connect("clicked", lambda _b, p=sl["path"]: self.on_select_part(p))
+                            row.pack_end(use_b, False, False, 0)
+
+                        if not sl.get("is_esp") and fst in ("ext2", "ext3", "ext4", "ntfs") and sl["size"] >= 4000 * 1024**2:
+                            shr_b = Gtk.Button(label="SHRINK / SPLIT")
+                            shr_b.connect("clicked", lambda _b, p=sl: self.on_shrink_part(p))
+                            row.pack_end(shr_b, False, False, 0)
+
+                        del_b = Gtk.Button(label="DELETE")
+                        del_b.get_style_context().add_class("btn-pri")
+                        del_b.connect("clicked", lambda _b, p=sl: self.on_delete_slice(p))
+                        row.pack_end(del_b, False, False, 0)
+                    self.storage_box.pack_start(row, False, False, 0)
+
+            self.storage_box.show_all()
+            self.disk_map.queue_draw()
+
+        def on_select_part(self, part_p: str) -> None:
+            sl = next((s for s in self.disk_map_slices if s.get("kind") == "part" and s.get("path") == part_p), None)
+            if sl:
+                fst = (sl.get("fstype") or "").lower()
+                lbl = (sl.get("label") or "").upper()
+                if fst and fst != "unformatted" and lbl != "MYOS":
+                    subprocess.Popen(["myos-sound", "interrupt"])
+                    dlg = Gtk.MessageDialog(
+                        transient_for=self, modal=True,
+                        message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.YES_NO,
+                        text=f"USE EXISTING {fst.upper()} PARTITION {part_p} ({fmt_bytes(sl['size'])}) AS TARGET?",
+                    )
+                    dlg.format_secondary_text(
+                        "WARNING: Installing directly onto an existing partition formats and ERASES all files/OS inside it.\n\n"
+                        "To keep existing files/OS untouched, choose NO, click [SHRINK / SPLIT], and then [+ CREATE PARTITION] in the freed space."
+                    )
+                    resp = dlg.run()
+                    dlg.destroy()
+                    if resp != Gtk.ResponseType.YES:
+                        return
+            self.selected_part_path = part_p
+            self.err_lbl.set_text("")
+            self.populate_storage_list()
+
+        def on_mode_toggled(self, *_) -> None:
+            self.populate_storage_list()
+
+        def on_cfdisk(self, *_) -> None:
+            d = self._active_disk()
+            if not d:
+                self.err_lbl.set_text("NO ELIGIBLE DRIVE TO OPEN IN CFDISK")
+                return
+            dpath = d["path"]
+            def run_cfd():
+                subprocess.run([
+                    "xfce4-terminal", "-T", f"CFDISK // {dpath}",
+                    "-x", "sh", "-c",
+                    'pkexec env TERM=xterm-256color cfdisk "$1"; echo ""; echo "[Done - press Enter]"; read _',
+                    "_", dpath,
+                ], check=False)
+                GLib.idle_add(self.refresh_disks)
+            threading.Thread(target=run_cfd, daemon=True).start()
+
+        def on_auto_create_efi(self, *_) -> None:
+            d = self._active_disk()
+            if not d:
+                return
+            _, gaps = disk_layout_sysfs(d)
+            usable = [g for g in gaps if g["size_mb"] >= 260]
+            if not usable:
+                self.err_lbl.set_text("NEED AT LEAST 260 MB FREE SPACE FOR EFI BOOT PARTITION")
+                return
+            g = usable[0]
+            cmd = ["/usr/local/bin/myos-install", "--part-create", d["path"], str(g["start_mb"]), str(g["start_mb"] + 256), "fat32"]
+            if os.geteuid() != 0:
+                cmd = ["pkexec"] + cmd
+            rc, out = run_out(cmd)
+            if rc == 0:
+                self.refresh_disks()
+                self.err_lbl.set_text("CREATED 256 MB EFI BOOT PARTITION")
+            else:
+                self.err_lbl.set_text(f"EFI ERR: {out[:45]}")
+
+        def on_create_in_gap(self, disk_info: dict, gap: dict) -> None:
+            max_gb = round(gap["size_mb"] / 1024.0, 1)
+            min_gb = 0.5 if gap["size_mb"] < 1024 else 1.0
+            def_gb = min(max_gb, max(min_gb, 20.0 if max_gb >= 32.0 else (round(max_gb * 0.5, 1) if max_gb > 4.0 else round(max_gb * 0.75, 1))))
+            dlg = Gtk.Dialog(title=f"CREATE PARTITION ON {disk_info['path']}", transient_for=self, modal=True)
+            dlg.set_default_size(s_px(460), s_px(290))
+            area = dlg.get_content_area()
+            area.set_spacing(10)
+            area.set_border_width(14)
+
+            hdr = Gtk.Label(label=f"UNALLOCATED FREE SPACE: {max_gb:.1f} GB", xalign=0)
+            hdr.get_style_context().add_class("sec-title")
+            area.pack_start(hdr, False, False, 0)
+
+            purpose_pick = PopoverPicker(width=s_px(360), height=s_px(110))
+            purpose_pick.append("ext4", "MY-OS SYSTEM PARTITION (MAIN / - EXT4)")
+            purpose_pick.append("fat32", "EFI BOOT PARTITION (256 MB - FAT32)")
+            purpose_pick.set_active(0)
+            area.pack_start(purpose_pick, False, False, 0)
+
+            sz_lbl = Gtk.Label(label=f"NEW PARTITION: {def_gb:.1f} GB   |   LEFT UNTOUCHED FREE: {max(0.0, max_gb - def_gb):.1f} GB", xalign=0)
+            sz_lbl.get_style_context().add_class("mono")
+
+            adj = Gtk.Adjustment(value=def_gb, lower=min_gb, upper=max(min_gb + 0.1, max_gb), step_increment=0.5, page_increment=2.0)
+            scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj)
+            scale.set_draw_value(False)
+            scale.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK)
+            scale.connect("scroll-event", lambda *_: True)
+            spin = Gtk.SpinButton(adjustment=adj, climb_rate=0.5, digits=1)
+            spin.set_width_chars(7)
+
+            def sync_sz_lbl(*_):
+                v = float(adj.get_value())
+                rem = max(0.0, round(max_gb - v, 1))
+                sz_lbl.set_text(f"NEW PARTITION: {v:.1f} GB   |   LEFT UNTOUCHED FREE: {rem:.1f} GB")
+
+            adj.connect("value-changed", sync_sz_lbl)
+
+            sz_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            sz_row.pack_start(scale, True, True, 0)
+            sz_row.pack_end(spin, False, False, 0)
+
+            presets = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            b_25 = Gtk.Button(label="25%")
+            b_25.connect("clicked", lambda *_: adj.set_value(max(min_gb, round(max_gb * 0.25, 1))))
+            b_50 = Gtk.Button(label="50% (HALF)")
+            b_50.connect("clicked", lambda *_: adj.set_value(max(min_gb, round(max_gb * 0.5, 1))))
+            b_all = Gtk.Button(label="USE ALL")
+            b_all.connect("clicked", lambda *_: adj.set_value(max_gb))
+            presets.pack_start(b_25, True, True, 0)
+            presets.pack_start(b_50, True, True, 0)
+            if max_gb >= 14.0:
+                b_12 = Gtk.Button(label="12 GB")
+                b_12.connect("clicked", lambda *_: adj.set_value(12.0))
+                presets.pack_start(b_12, True, True, 0)
+            presets.pack_start(b_all, True, True, 0)
+
+            def on_purpose_change(oid: str) -> None:
+                is_efi = oid == "fat32"
+                scale.set_sensitive(not is_efi)
+                spin.set_sensitive(not is_efi)
+                presets.set_sensitive(not is_efi)
+                if is_efi:
+                    sz_lbl.set_text("ALLOCATES: 256 MB (FIXED EFI BOOT)")
+                else:
+                    sync_sz_lbl()
+
+            purpose_pick._on_change = on_purpose_change
+
+            area.pack_start(sz_lbl, False, False, 0)
+            area.pack_start(sz_row, False, False, 0)
+            area.pack_start(presets, False, False, 0)
+
+            dlg.add_button("CANCEL", Gtk.ResponseType.CANCEL)
+            ok_b = dlg.add_button("CREATE PARTITION", Gtk.ResponseType.OK)
+            ok_b.get_style_context().add_class("btn-pri")
+            dlg.show_all()
+
+            resp = dlg.run()
+            spin.update()
+            fs_t = purpose_pick.get_active_id() or "ext4"
+            chosen_gb = float(adj.get_value())
+            dlg.destroy()
+
+            if resp == Gtk.ResponseType.OK:
+                start_mb = max(2, gap["start_mb"])
+                avail_mb = max(128, gap["end_mb"] - start_mb)
+                if fs_t == "fat32":
+                    req_mb = min(256, avail_mb)
+                elif chosen_gb >= max_gb - 0.05:
+                    req_mb = max(128, avail_mb - 1)
+                else:
+                    req_mb = max(128, min(int(chosen_gb * 1024), avail_mb - 1))
+                end_mb = start_mb + req_mb
+                cmd = ["/usr/local/bin/myos-install", "--part-create", disk_info["path"], str(start_mb), str(end_mb), fs_t]
+                if os.geteuid() != 0:
+                    cmd = ["pkexec"] + cmd
+                rc, out = run_out(cmd)
+                if rc == 0:
+                    new_dev = out.splitlines()[-1].strip()
+                    if fs_t == "ext4":
+                        self.selected_part_path = new_dev
+                    self.rb_part.set_active(True)
+                    self.refresh_disks()
+                    self.err_lbl.set_text(f"CREATED {new_dev} ({fs_t.upper()})")
+                else:
+                    subprocess.Popen(["myos-sound", "error"])
+                    self.err_lbl.set_text(f"CREATE ERR: {out[:50]}")
+
+        def on_shrink_part(self, tgt: dict) -> None:
+            self.err_lbl.set_text(f"SCANNING {tgt['path']} USAGE...")
+            while Gtk.events_pending():
+                Gtk.main_iteration()
+            cmd_info = ["/usr/local/bin/myos-install", "--part-info", tgt["path"]]
+            if os.geteuid() != 0:
+                cmd_info = ["pkexec"] + cmd_info
+            rc, out = run_out(cmd_info)
+            if rc != 0:
+                self.err_lbl.set_text(f"SHRINK SCAN ERR: {out.splitlines()[-1][:45] if out else rc}")
+                return
+            try:
+                info = json.loads(out.splitlines()[-1])
+            except Exception as exc:
+                self.err_lbl.set_text(f"SHRINK INFO ERR: {str(exc)[:45]}")
+                return
+            self.err_lbl.set_text("")
+            tot_gb = round(info["total_mb"] / 1024.0, 1)
+            used_gb = round(info["used_mb"] / 1024.0, 1)
+            min_gb = round(info["min_mb"] / 1024.0, 1)
+            max_carve_gb = round(max(0.0, tot_gb - min_gb), 1)
+            if max_carve_gb < 0.5:
+                self.err_lbl.set_text(f"ONLY {max_carve_gb:.1f} GB FREEABLE BEYOND USED DATA ({used_gb:.1f} GB)")
+                return
+            min_carve = 0.5
+            def_carve = min(max_carve_gb, max(min_carve, round(max_carve_gb * 0.5, 1)))
+
+            dlg = Gtk.Dialog(title=f"SHRINK & CARVE SPACE FROM {tgt['path']} ({info['fstype'].upper()})", transient_for=self, modal=True)
+            dlg.set_default_size(s_px(510), s_px(320))
+            area = dlg.get_content_area()
+            area.set_spacing(10)
+            area.set_border_width(14)
+
+            hdr = Gtk.Label(
+                label=f"{tgt['path']}  |  TOTAL: {tot_gb:.1f} GB  |  USED DATA: ~{used_gb:.1f} GB  |  MAX CARVABLE: {max_carve_gb:.1f} GB",
+                xalign=0,
+            )
+            hdr.get_style_context().add_class("sec-title")
+            area.pack_start(hdr, False, False, 0)
+
+            note = Gtk.Label(
+                label=f"Existing data ({used_gb:.1f} GB) stays safe inside {tgt['path']}. Choose how much unused space to split off (up to {max_carve_gb:.1f} GB).",
+                xalign=0,
+            )
+            note.set_line_wrap(True)
+            note.get_style_context().add_class("muted")
+            area.pack_start(note, False, False, 0)
+
+            sz_lbl = Gtk.Label(
+                label=f"KEEP DATA SAFELY: {tot_gb - def_carve:.1f} GB   |   FREE FOR MY-OS: {def_carve:.1f} GB",
+                xalign=0,
+            )
+            sz_lbl.get_style_context().add_class("mono")
+
+            adj = Gtk.Adjustment(value=def_carve, lower=min_carve, upper=max(min_carve + 0.1, max_carve_gb), step_increment=0.5, page_increment=2.0)
+            scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj)
+            scale.set_draw_value(False)
+            scale.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK)
+            scale.connect("scroll-event", lambda *_: True)
+            spin = Gtk.SpinButton(adjustment=adj, climb_rate=0.5, digits=1)
+            spin.set_width_chars(7)
+
+            def sync_shr(*_):
+                carve = float(adj.get_value())
+                keep = max(min_gb, round(tot_gb - carve, 1))
+                sz_lbl.set_text(f"KEEP DATA SAFELY: {keep:.1f} GB   |   FREE FOR MY-OS: {carve:.1f} GB")
+
+            adj.connect("value-changed", sync_shr)
+            sz_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            sz_row.pack_start(scale, True, True, 0)
+            sz_row.pack_end(spin, False, False, 0)
+
+            shr_pre = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            p25 = Gtk.Button(label="CARVE 25%")
+            p25.connect("clicked", lambda *_: adj.set_value(max(min_carve, round(max_carve_gb * 0.25, 1))))
+            p50 = Gtk.Button(label="CARVE 50%")
+            p50.connect("clicked", lambda *_: adj.set_value(max(min_carve, round(max_carve_gb * 0.5, 1))))
+            pmax = Gtk.Button(label=f"MAX FREE ({max_carve_gb:.1f} GB)")
+            pmax.connect("clicked", lambda *_: adj.set_value(max_carve_gb))
+            shr_pre.pack_start(p25, True, True, 0)
+            shr_pre.pack_start(p50, True, True, 0)
+            shr_pre.pack_start(pmax, True, True, 0)
+
+            area.pack_start(sz_lbl, False, False, 0)
+            area.pack_start(sz_row, False, False, 0)
+            area.pack_start(shr_pre, False, False, 0)
+
+            dlg.add_button("CANCEL", Gtk.ResponseType.CANCEL)
+            ok_b = dlg.add_button("SHRINK SAFELY", Gtk.ResponseType.OK)
+            ok_b.get_style_context().add_class("btn-pri")
+            dlg.show_all()
+
+            resp = dlg.run()
+            spin.update()
+            carve_gb = float(adj.get_value())
+            dlg.destroy()
+
+            if resp == Gtk.ResponseType.OK:
+                new_mb = max(info["min_mb"], min(info["total_mb"] - 256, int((tot_gb - carve_gb) * 1024)))
+                self.err_lbl.set_text(f"SHRINKING {tgt['path']} TO KEEP {tot_gb - carve_gb:.1f} GB SAFE (WAIT)...")
+                while Gtk.events_pending():
+                    Gtk.main_iteration()
+                cmd = ["/usr/local/bin/myos-install", "--part-shrink", tgt["path"], str(new_mb)]
+                if os.geteuid() != 0:
+                    cmd = ["pkexec"] + cmd
+                rc_s, out_s = run_out(cmd)
+                if rc_s == 0:
+                    if self.selected_part_path == tgt["path"]:
+                        self.selected_part_path = ""
+                    self.refresh_disks()
+                    self.err_lbl.set_text(f"SHRUNK {tgt['path']} -> CLICK [+ CREATE PARTITION] IN FREE SPACE!")
+                else:
+                    subprocess.Popen(["myos-sound", "error"])
+                    self.err_lbl.set_text(f"SHRINK ERR: {out_s.splitlines()[-1][:45] if out_s else rc_s}")
+
+        def on_delete_slice(self, tgt: dict) -> None:
+            subprocess.Popen(["myos-sound", "interrupt"])
+            dlg = Gtk.MessageDialog(
+                transient_for=self, modal=True,
+                message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.YES_NO,
+                text=f"DELETE PARTITION {tgt['path']} ({fmt_bytes(tgt['size'])}, {tgt['fstype']})?",
+            )
+            dlg.format_secondary_text("All data on this partition will become Unallocated Free Space.")
+            resp = dlg.run()
+            dlg.destroy()
+            if resp == Gtk.ResponseType.YES:
+                cmd = ["/usr/local/bin/myos-install", "--part-delete", tgt["path"]]
+                if os.geteuid() != 0:
+                    cmd = ["pkexec"] + cmd
+                rc, out = run_out(cmd)
+                if rc == 0:
+                    if self.selected_part_path == tgt["path"]:
+                        self.selected_part_path = ""
+                    self.refresh_disks()
+                    self.err_lbl.set_text(f"DELETED {tgt['path']}")
+                else:
+                    self.err_lbl.set_text(f"DELETE ERR: {out[:50]}")
+
+        def selected_target(self) -> tuple[str, dict | None]:
+            d = self._active_disk()
+            if self.rb_erase.get_active():
+                return "erase_disk", d
+            for p in self.parts:
+                if p["path"] == self.selected_part_path:
+                    return "partition", p
+            return "partition", None
+
+        def _on_pw_insert_text(self, editable, new_text: str, _length: int, _pos) -> None:
+            if new_text and not all(32 <= ord(c) <= 126 for c in new_text):
+                editable.stop_emission_by_name("insert-text")
+                self.err_lbl.set_text("ASCII CHARACTERS ONLY IN PASSWORDS (NO EMOJIS)")
+
+        def build_config(self) -> dict | None:
+            uname = self.ent_user.get_text().strip()
+            host = self.ent_host.get_text().strip()
+            pw = self.ent_pw.get_text()
+            pw2 = self.ent_pw2.get_text()
+
+            err = validate_username(uname) or validate_hostname(host) or validate_password(pw)
+            if err:
+                self.err_lbl.set_text(err)
+                return None
+            if pw != pw2:
+                self.err_lbl.set_text("PASSWORDS DO NOT MATCH")
+                return None
+            if not squashfs_path:
+                self.err_lbl.set_text("LIVE SYSTEM IMAGE MISSING (/run/live/medium)")
+                return None
+
+            mode, tgt = self.selected_target()
+            if not tgt:
+                self.err_lbl.set_text("SELECT A VALID TARGET DISK OR PARTITION")
+                return None
+
+            efi_id = self.efi_combo.get_active_id() or "AUTO" if mode == "partition" else ""
+            return {
+                "mode": mode,
+                "target_disk": tgt["path"] if mode == "erase_disk" else tgt["disk"],
+                "target_part": "" if mode == "erase_disk" else tgt["path"],
+                "target_size": fmt_bytes(tgt["size"]),
+                "target_model": tgt["model"],
+                "efi_part": efi_id,
+                "username": uname,
+                "password": pw,
+                "hostname": host,
+                "timezone": self.tz_combo.get_active_text() or "UTC",
+                "boot_auth": self.chk_boot_auth.get_active(),
+                "style": sname,
+                "dock": dock_mode,
+            }
+
+        def go_page(self, idx: int) -> None:
+            self.page_idx = idx
+            self.err_lbl.set_text("")
+            self.stack.set_visible_child_name(f"p{idx}")
+            for i, lbl in enumerate(self.step_labels):
+                ctx = lbl.get_style_context()
+                ctx.remove_class("step-active")
+                ctx.remove_class("step-done")
+                if i < idx or (idx == 3 and self.install_done):
+                    ctx.add_class("step-done")
+                elif i == idx:
+                    ctx.add_class("step-active")
+            self.sync_nav()
+
+        def sync_nav(self) -> None:
+            if self.page_idx == 3:
+                self.btn_back.set_sensitive(False)
+                self.btn_next.set_sensitive(False)
+                return
+            self.btn_back.set_sensitive(self.page_idx > 0)
+            if self.page_idx == 2:
+                self.btn_next.set_label("FORMAT & INSTALL")
+                self.btn_next.set_sensitive(self.chk_confirm.get_active())
+            else:
+                self.btn_next.set_label("NEXT STEP")
+                self.btn_next.set_sensitive(True)
+
+        def on_back(self, *_) -> None:
+            if self.page_idx > 0 and not self.installing:
+                self.go_page(self.page_idx - 1)
+
+        def on_next(self, *_) -> None:
+            self.err_lbl.set_text("")
+            if self.page_idx == 0:
+                uname = self.ent_user.get_text().strip()
+                host = self.ent_host.get_text().strip()
+                pw = self.ent_pw.get_text()
+                pw2 = self.ent_pw2.get_text()
+                err = validate_username(uname) or validate_hostname(host) or validate_password(pw)
+                if err:
+                    self.err_lbl.set_text(err)
+                    return
+                if pw != pw2:
+                    self.err_lbl.set_text("PASSWORDS DO NOT MATCH")
+                    return
+                self.go_page(1)
+            elif self.page_idx == 1:
+                cfg = self.build_config()
+                if not cfg:
+                    return
+                if cfg["mode"] == "partition" and os.path.isdir("/sys/firmware/efi"):
+                    efi_sel = cfg.get("efi_part", "AUTO")
+                    has_efi = (efi_sel != "AUTO" and os.path.exists(efi_sel)) or bool(self.efis)
+                    if not has_efi:
+                        self.err_lbl.set_text("UEFI NEEDS AN EFI BOOT PARTITION — CLICK [+ AUTO 256MB EFI] FIRST")
+                        return
+                self.chk_confirm.set_active(False)
+                tgt = cfg["target_disk"] if cfg["mode"] == "erase_disk" else cfg["target_part"]
+                mode_s = (
+                    f"ERASE ENTIRE DISK -> GPT (BIOS 1M + EFI 256M + EXT4 ROOT)"
+                    if cfg["mode"] == "erase_disk"
+                    else f"FORMAT PARTITION AS EXT4 (EFI={cfg['efi_part']})"
+                )
+                self.summary_lbl.set_text(
+                    f"ACCOUNT     : {cfg['username']}@{cfg['hostname']}\n"
+                    f"TIMEZONE    : {cfg['timezone']}\n"
+                    f"BOOT LOGIN  : {'ENABLED' if cfg['boot_auth'] else 'DISABLED'}\n"
+                    f"STYLE/DOCK  : {cfg['style']} / {cfg['dock']}\n"
+                    f"TARGET      : {tgt}  ({cfg['target_size']}, {cfg['target_model']})\n"
+                    f"LAYOUT      : {mode_s}"
+                )
+                self.warn_lbl.set_text(
+                    f"WARNING: ALL EXISTING DATA ON {tgt} ({cfg['target_size']}) WILL BE PERMANENTLY DESTROYED."
+                )
+                self.go_page(2)
+            elif self.page_idx == 2:
+                cfg = self.build_config()
+                if not cfg:
+                    return
+                tgt = cfg["target_disk"] if cfg["mode"] == "erase_disk" else cfg["target_part"]
+                dlg = Gtk.MessageDialog(
+                    transient_for=self,
+                    modal=True,
+                    message_type=Gtk.MessageType.WARNING,
+                    buttons=Gtk.ButtonsType.YES_NO,
+                    text=f"FORMAT {tgt} ({cfg['target_size']}) AND INSTALL MY-OS?",
+                )
+                dlg.format_secondary_text("This writes partitions, filesystems, and GRUB bootloader.")
+                resp = dlg.run()
+                dlg.destroy()
+                if resp == Gtk.ResponseType.YES:
+                    self.start_install(cfg)
+
+        def append_log(self, text: str) -> None:
+            buf = self.log_tv.get_buffer()
+            buf.insert(buf.get_end_iter(), text + "\n")
+            mark = buf.create_mark(None, buf.get_end_iter(), False)
+            self.log_tv.scroll_to_mark(mark, 0.0, False, 0.0, 0.0)
+
+        def start_install(self, cfg: dict) -> None:
+            self.installing = True
+            self.install_done = False
+            self.go_page(3)
+            self.pbar.set_fraction(0.02)
+            self.pbar.set_text("2%")
+
+            fd, tmp_json = tempfile.mkstemp(prefix="myos-install-", suffix=".json")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(cfg, f)
+            os.chmod(tmp_json, 0o600)
+
+            def worker() -> None:
+                cmd = ["/usr/local/bin/myos-install", "--apply-json", tmp_json]
+                if os.geteuid() != 0:
+                    cmd = ["pkexec"] + cmd
+                ok = False
+                try:
+                    proc = subprocess.Popen(
+                        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+                    )
+                    assert proc.stdout is not None
+                    for line in proc.stdout:
+                        line = line.rstrip("\r\n")
+                        if line.startswith("PROGRESS:"):
+                            parts_l = line.split(":", 2)
+                            pct = int(parts_l[1])
+                            msg = parts_l[2]
+                            GLib.idle_add(self.update_progress, pct, msg)
+                        else:
+                            GLib.idle_add(self.append_log, line)
+                    rc = proc.wait()
+                    ok = rc == 0
+                    GLib.idle_add(self.finish_install, ok, "" if ok else f"Installer exited with code {rc}")
+                except Exception as exc:
+                    GLib.idle_add(self.finish_install, False, str(exc))
+                finally:
+                    try:
+                        os.remove(tmp_json)
+                    except OSError:
+                        pass
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def update_progress(self, pct: int, msg: str) -> None:
+            self.pbar.set_fraction(max(0.0, min(1.0, pct / 100.0)))
+            self.pbar.set_text(f"{pct}%")
+            self.inst_status.set_text(msg.upper())
+            self.append_log(f"[{pct:3d}%] {msg}")
+
+        def finish_install(self, ok: bool, err_msg: str) -> None:
+            self.installing = False
+            if ok:
+                self.install_done = True
+                self.go_page(3)
+                self.pbar.set_fraction(1.0)
+                self.pbar.set_text("100%")
+                self.inst_status.set_text("INSTALLATION COMPLETE // READY TO REBOOT")
+                self.btn_reboot.set_sensitive(True)
+                self.btn_close.set_sensitive(True)
+            else:
+                self.inst_status.set_text(f"FAILED: {err_msg}")
+                self.append_log(f"ERROR: {err_msg}")
+                self.btn_close.set_sensitive(True)
+
+    InstallerWindow()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--apply-json":
+        with open(sys.argv[2], "r", encoding="utf-8") as fh:
+            install_backend(json.load(fh))
+    elif len(sys.argv) >= 3 and sys.argv[1] == "--part-scan":
+        print(json.dumps(part_scan_free(sys.argv[2])))
+    elif len(sys.argv) >= 6 and sys.argv[1] == "--part-create":
+        print(part_create(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]))
+    elif len(sys.argv) >= 3 and sys.argv[1] == "--part-delete":
+        part_delete(sys.argv[2])
+    elif len(sys.argv) >= 3 and sys.argv[1] == "--part-info":
+        print(json.dumps(part_usage_info(sys.argv[2])))
+    elif len(sys.argv) >= 4 and sys.argv[1] == "--part-shrink":
+        print(json.dumps(part_shrink(sys.argv[2], int(sys.argv[3]))))
+    else:
+        run_gui()

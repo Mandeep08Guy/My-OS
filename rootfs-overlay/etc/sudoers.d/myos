@@ -1,0 +1,3 @@
+# Enforce standard password prompt for Terminal sudo while keeping 5-min session timeout
+Defaults timestamp_timeout=5
+%sudo ALL=(ALL:ALL) ALL

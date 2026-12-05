@@ -1,0 +1,42 @@
+#!/bin/sh
+# Switch or cycle Openbox virtual desktops cleanly from panel clicks or keys.
+set -eu
+
+cur_desktop() {
+    xprop -root _NET_CURRENT_DESKTOP 2>/dev/null | awk -F'= ' '{print $2}' | tr -d ' '
+}
+
+desktop_count() {
+    xprop -root _NET_NUMBER_OF_DESKTOPS 2>/dev/null | awk -F'= ' '{print $2}' | tr -d ' '
+}
+
+CUR="$(cur_desktop || echo 0)"
+CNT="$(desktop_count || echo 2)"
+CUR="${CUR:-0}"
+CNT="${CNT:-2}"
+[ "$CNT" -ge 1 ] 2>/dev/null || CNT=2
+
+case "${1:-toggle}" in
+    toggle|next)
+        TARGET=$(( (CUR + 1) % CNT ))
+        ;;
+    prev)
+        TARGET=$(( (CUR - 1 + CNT) % CNT ))
+        ;;
+    0|1|2|3|4|5|6|7)
+        TARGET="$1"
+        ;;
+    1-based)
+        TARGET=$(( ${2:-1} - 1 ))
+        ;;
+    *)
+        printf "Usage: myos-ws [toggle|next|prev|0|1]\n" >&2
+        exit 1
+        ;;
+esac
+
+if command -v xdotool >/dev/null 2>&1; then
+    xdotool set_desktop "$TARGET"
+elif command -v wmctrl >/dev/null 2>&1; then
+    wmctrl -s "$TARGET"
+fi

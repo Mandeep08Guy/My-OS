@@ -1,0 +1,1006 @@
+#!/usr/bin/env python3
+"""My-OS unified Neo-Brutalist / Bauhaus style, wallpaper & dock switcher."""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+CFG_DIR = os.path.join(HOME, ".config", "myos")
+STYLES_JSON = "/usr/share/myos/styles.json"
+WALLPAPER_GEN = "/usr/share/myos/gen_wallpaper.py"
+DEFAULT_STYLE = "bauhaus-paper"
+DEFAULT_DOCK = "bottom"
+DEFAULT_TASKBAR = "auto"
+
+
+def current_taskbar_mode() -> str:
+    p = os.path.join(CFG_DIR, "taskbar_mode")
+    if os.path.exists(p):
+        val = open(p, "r", encoding="utf-8").read().strip().lower()
+        if val in ("auto", "full", "icons"):
+            return val
+    return DEFAULT_TASKBAR
+
+
+def is_taskbar_icons_only() -> bool:
+    mode = current_taskbar_mode()
+    if mode == "icons":
+        return True
+    if mode == "full":
+        return False
+    cp = os.path.join(CFG_DIR, "taskbar_compact")
+    if os.path.exists(cp):
+        try:
+            return open(cp, "r", encoding="utf-8").read().strip() == "1"
+        except OSError:
+            pass
+    return False
+
+
+def load_styles() -> dict:
+    with open(STYLES_JSON, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def current_style() -> str:
+    p = os.path.join(CFG_DIR, "style")
+    if os.path.exists(p):
+        val = open(p, "r", encoding="utf-8").read().strip()
+        if val:
+            return val
+    return DEFAULT_STYLE
+
+
+def current_dock() -> str:
+    p = os.path.join(CFG_DIR, "dock")
+    if os.path.exists(p):
+        val = open(p, "r", encoding="utf-8").read().strip()
+        if val in ("bottom", "autohide", "none"):
+            return val
+    return DEFAULT_DOCK
+
+
+def write_text(path: str, text: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+
+
+def load_access_cfg() -> dict:
+    cfg = {"text_scale": "100", "cursor_size": 24, "high_contrast": False, "key_repeat": "fast"}
+    p = os.path.join(CFG_DIR, "access.json")
+    if os.path.exists(p):
+        try:
+            cfg.update(json.load(open(p, "r", encoding="utf-8")))
+        except Exception:
+            pass
+    return cfg
+
+
+def ui_scale() -> float:
+    try:
+        v = int(str(load_access_cfg().get("text_scale", "100")).strip())
+        if v in (100, 125, 150):
+            return v / 100.0
+    except Exception:
+        pass
+    return 1.0
+
+
+def sc(v: float) -> int:
+    return max(1, int(round(v * ui_scale())))
+
+
+def scf(v: float) -> str:
+    return f"{round(v * ui_scale(), 1):g}"
+
+
+def sync_desktop_icons(st: dict, wp_path: str) -> None:
+    desk_dir = os.path.join(HOME, ".config", "pcmanfm", "myos")
+    os.makedirs(desk_dir, exist_ok=True)
+    pc_conf = os.path.join(desk_dir, "pcmanfm.conf")
+    if not os.path.exists(pc_conf):
+        write_text(pc_conf, "[config]\nbm_open_method=0\nshow_hidden=0\nquick_exec=1\n\n[ui]\nwin_width=860\nwin_height=540\nview_mode=icon\nshow_hidden=0\nside_pane_mode=places\n")
+    acc = load_access_cfg()
+    fsize = {"100": "9.5", "125": "11", "150": "13"}.get(str(acc.get("text_scale", "100")), "9.5")
+    items_conf = f"""[*]
+wallpaper_mode=crop
+wallpaper_common=1
+wallpaper={wp_path}
+desktop_bg={st["bg"]}
+desktop_fg={st["ink"]}
+desktop_shadow={st["surface"]}
+desktop_font=Inter {fsize}
+show_wm_menu=1
+sort=mtime;ascending;mfiles;
+show_documents=0
+show_trash=1
+show_mounts=1
+"""
+    cfg_file = os.path.join(desk_dir, "desktop-items-0.conf")
+    extra_sections = ""
+    if os.path.exists(cfg_file):
+        try:
+            raw = open(cfg_file, "r", encoding="utf-8", errors="ignore").read()
+            parts_sec = re.split(r"(?m)^(?=\[)", raw)
+            kept = [s for s in parts_sec if s.strip() and not s.lstrip().startswith("[*]")]
+            if kept:
+                extra_sections = "\n" + "\n".join(s.strip() for s in kept) + "\n"
+        except OSError:
+            pass
+    write_text(cfg_file, items_conf + extra_sections)
+    di_flag = os.path.join(CFG_DIR, "desktop_icons")
+    enabled = os.path.exists(di_flag) and open(di_flag, "r", encoding="utf-8").read().strip() == "on"
+    if os.environ.get("DISPLAY"):
+        subprocess.run(["pkill", "-f", "pcmanfm --desktop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        if enabled:
+            os.makedirs(os.path.join(HOME, "Desktop"), exist_ok=True)
+            res = subprocess.run(["pgrep", "-f", "/usr/local/bin/myos-desktop"], capture_output=True, check=False)
+            if res.returncode == 0:
+                subprocess.run(["pkill", "-SIGUSR1", "-f", "/usr/local/bin/myos-desktop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            else:
+                subprocess.Popen(["/usr/local/bin/myos-desktop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        else:
+            subprocess.run(["pkill", "-f", "/usr/local/bin/myos-desktop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def sync_gtk_xsettings(st: dict) -> None:
+    prefer_dark = "1" if st["is_dark"] else "0"
+    acc = load_access_cfg()
+    scale = str(acc.get("text_scale", "100"))
+    font_sz, dpi_val, dpi_xft = {
+        "100": ("9.5", 96, 98304),
+        "125": ("11", 120, 122880),
+        "150": ("13", 144, 147456),
+    }.get(scale, ("9.5", 96, 98304))
+    cur_sz = max(24, min(48, int(acc.get("cursor_size", 24))))
+
+    gtk_ini = f"""[Settings]
+gtk-theme-name={st["gtk_theme"]}
+gtk-icon-theme-name={st["icon_theme"]}
+gtk-font-name=Inter {font_sz}
+gtk-cursor-theme-name=Adwaita
+gtk-cursor-theme-size={cur_sz}
+gtk-application-prefer-dark-theme={prefer_dark}
+gtk-decoration-layout=menu:minimize,maximize,close
+"""
+    write_text(os.path.join(HOME, ".config", "gtk-3.0", "settings.ini"), gtk_ini)
+    write_text(os.path.join(HOME, ".config", "gtk-4.0", "settings.ini"), gtk_ini)
+
+    gtk2 = f"""gtk-theme-name="{st["gtk_theme"]}"
+gtk-icon-theme-name="{st["icon_theme"]}"
+gtk-font-name="Inter {font_sz}"
+gtk-cursor-theme-size={cur_sz}
+"""
+    write_text(os.path.join(HOME, ".gtkrc-2.0"), gtk2)
+
+    xset_cfg = os.path.join(HOME, ".xsettingsd")
+    xset_text = f"""Net/ThemeName "{st["gtk_theme"]}"
+Net/IconThemeName "{st["icon_theme"]}"
+Gtk/FontName "Inter {font_sz}"
+Gtk/CursorThemeName "Adwaita"
+Gtk/CursorThemeSize {cur_sz}
+Gtk/ApplicationPreferDarkTheme {prefer_dark}
+Xft/DPI {dpi_xft}
+Xft/Antialias 1
+Xft/Hinting 1
+Xft/HintStyle "hintslight"
+Xft/RGBA "rgb"
+"""
+    write_text(xset_cfg, xset_text)
+
+    xres_path = os.path.join(HOME, ".Xresources")
+    write_text(xres_path, f"Xft.dpi: {dpi_val}\nXcursor.theme: Adwaita\nXcursor.size: {cur_sz}\n")
+
+    if os.environ.get("DISPLAY"):
+        if shutil.which("xrdb"):
+            subprocess.run(["xrdb", "-merge", xres_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        rate = {"slow": ("650", "18"), "normal": ("400", "25"), "fast": ("260", "35")}.get(str(acc.get("key_repeat", "fast")), ("260", "35"))
+        if shutil.which("xset"):
+            subprocess.run(["xset", "r", "rate", rate[0], rate[1]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    if os.environ.get("DISPLAY") and shutil.which("xsettingsd"):
+        res = subprocess.run(["pkill", "-HUP", "-x", "xsettingsd"], check=False)
+        if res.returncode != 0:
+            subprocess.Popen(
+                ["xsettingsd", "-c", xset_cfg],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+
+    if shutil.which("gsettings"):
+        scheme = "prefer-dark" if st["is_dark"] else "default"
+        cmd_gs = (
+            f"gsettings set org.gnome.desktop.interface color-scheme {scheme} && "
+            f"gsettings set org.gnome.desktop.interface gtk-theme {st['gtk_theme']} && "
+            f"gsettings set org.gnome.desktop.interface icon-theme {st['icon_theme']}"
+        )
+        subprocess.Popen(
+            ["sh", "-c", cmd_gs],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+
+def update_openbox(st: dict, dock_mode: str) -> None:
+    theme_dir = os.path.join(HOME, ".themes", "MyOSActive", "openbox-3")
+    os.makedirs(theme_dir, exist_ok=True)
+    src_dir = "/usr/share/themes/MyOSBrutal/openbox-3"
+    for xbm in ("close.xbm", "max.xbm", "max_toggled.xbm", "iconify.xbm"):
+        src = os.path.join(src_dir, xbm)
+        if os.path.exists(src):
+            shutil.copy2(src, os.path.join(theme_dir, xbm))
+
+    title_bg = st["surface"] if st["is_dark"] else st["ink"]
+    title_fg = st["ink"] if st["is_dark"] else st["surface"]
+    inact_bg = st["stone"]
+    inact_fg = st["muted"]
+    border_col = st["ink"]
+
+    themerc = f"""# MyOSActive Openbox 3 theme ({st["label"]})
+border.width: {max(2, sc(2))}
+padding.width: {sc(8)}
+padding.height: {sc(5)}
+window.handle.width: {sc(4)}
+window.client.padding.width: 0
+window.client.padding.height: 0
+menu.overlap.x: 0
+menu.overlap.y: 0
+
+window.active.border.color: {border_col}
+window.inactive.border.color: {border_col}
+
+window.active.title.bg: flat solid
+window.active.title.bg.color: {title_bg}
+window.inactive.title.bg: flat solid
+window.inactive.title.bg.color: {inact_bg}
+
+window.active.handle.bg: flat solid
+window.active.handle.bg.color: {st["accent"]}
+window.inactive.handle.bg: flat solid
+window.inactive.handle.bg.color: {inact_bg}
+
+window.active.grip.bg: flat solid
+window.active.grip.bg.color: {st["primary"]}
+window.inactive.grip.bg: flat solid
+window.inactive.grip.bg.color: {border_col}
+
+window.active.label.bg: parentrelative
+window.active.label.text.color: {title_fg}
+window.inactive.label.bg: parentrelative
+window.inactive.label.text.color: {inact_fg}
+window.label.text.justify: left
+
+window.active.button.unpressed.bg: parentrelative
+window.active.button.unpressed.image.color: {title_fg}
+window.active.button.hover.bg: flat solid
+window.active.button.hover.bg.color: {st["secondary"]}
+window.active.button.hover.image.color: #FFFFFF
+window.active.button.pressed.bg: flat solid
+window.active.button.pressed.bg.color: {st["stone"]}
+window.active.button.pressed.image.color: {st["ink"]}
+window.active.button.disabled.bg: parentrelative
+window.active.button.disabled.image.color: {st["muted"]}
+
+window.active.button.max.hover.bg: flat solid
+window.active.button.max.hover.bg.color: {st["accent"]}
+window.active.button.max.hover.image.color: #121212
+window.active.button.toggled.unpressed.bg: parentrelative
+window.active.button.toggled.unpressed.image.color: {title_fg}
+window.active.button.toggled.hover.bg: flat solid
+window.active.button.toggled.hover.bg.color: {st["accent"]}
+window.active.button.toggled.hover.image.color: #121212
+
+window.active.button.close.hover.bg: flat solid
+window.active.button.close.hover.bg.color: {st["primary"]}
+window.active.button.close.hover.image.color: #FFFFFF
+
+window.inactive.button.unpressed.bg: parentrelative
+window.inactive.button.unpressed.image.color: {inact_fg}
+window.inactive.button.hover.bg: flat solid
+window.inactive.button.hover.bg.color: {st["ink"]}
+window.inactive.button.hover.image.color: {st["bg"]}
+
+menu.border.width: 2
+menu.border.color: {border_col}
+menu.title.bg: flat solid
+menu.title.bg.color: {title_bg}
+menu.title.text.color: {title_fg}
+menu.title.text.justify: left
+menu.items.bg: flat solid
+menu.items.bg.color: {st["surface"]}
+menu.items.text.color: {st["ink"]}
+menu.items.disabled.text.color: {st["muted"]}
+menu.items.active.bg: flat solid
+menu.items.active.bg.color: {st["accent"]}
+menu.items.active.text.color: #121212
+menu.separator.color: {border_col}
+menu.separator.width: 2
+menu.separator.padding.width: 6
+menu.separator.padding.height: 4
+
+osd.border.width: 2
+osd.border.color: {border_col}
+osd.bg: flat solid
+osd.bg.color: {st["surface"]}
+osd.label.bg: parentrelative
+osd.label.text.color: {st["ink"]}
+osd.hilight.bg: flat solid
+osd.hilight.bg.color: {st["primary"]}
+osd.unhilight.bg: flat solid
+osd.unhilight.bg.color: {st["stone"]}
+"""
+    write_text(os.path.join(theme_dir, "themerc"), themerc)
+
+    rc_path = os.path.join(HOME, ".config", "openbox", "rc.xml")
+    if os.path.exists(rc_path):
+        rc = open(rc_path, "r", encoding="utf-8").read()
+        rc = re.sub(r"<theme>\s*<name>[^<]+</name>", "<theme>\n    <name>MyOSActive</name>", rc, count=1)
+        top_m = str(sc(34))
+        bot_m = str(sc(60)) if dock_mode == "bottom" else "0"
+        ob_sz = scf(9.0)
+        rc = re.sub(r"(<name>JetBrains Mono</name>\s*<size>)[^<]+(</size>)", rf"\g<1>{ob_sz}\g<2>", rc)
+        rc = re.sub(
+            r"<margins>.*?</margins>",
+            f"<margins>\n    <top>{top_m}</top>\n    <bottom>{bot_m}</bottom>\n    <left>0</left>\n    <right>0</right>\n  </margins>",
+            rc,
+            count=1,
+            flags=re.S,
+        )
+        write_text(rc_path, rc)
+
+
+def update_tint2(st: dict, dock_mode: str) -> None:
+    ink = st["ink"]
+    surf = st["surface"]
+    bg = st["bg"]
+    stone = st["stone"]
+    accent = st["accent"]
+    active_fg = "#121212"
+
+    topbar = f"""# My-OS Top Instrument Bar ({st["label"]})
+rounded = 0
+border_width = 2
+border_sides = B
+background_color = {surf} 100
+border_color = {ink} 100
+
+rounded = 0
+border_width = 2
+border_sides = TBLR
+background_color = {accent} 100
+border_color = {ink} 100
+
+rounded = 0
+border_width = 1
+border_sides = TBLR
+background_color = {bg} 100
+border_color = {ink} 100
+
+rounded = 0
+border_width = 1
+border_sides = TBLR
+background_color = {accent} 100
+border_color = {ink} 100
+
+rounded = 0
+border_width = 0
+background_color = {ink} 100
+border_color = {ink} 100
+
+rounded = 0
+border_width = 2
+border_sides = LR
+background_color = {stone} 100
+border_color = {ink} 100
+
+panel_items = P:E:T:E:E:E:E:E:E:P:C:P
+panel_size = 100% {sc(34)}
+panel_margin = 0 0
+panel_padding = {sc(5)} {sc(2)} {sc(4)}
+panel_background_id = 1
+wm_menu = 1
+panel_dock = 0
+panel_position = top center horizontal
+panel_layer = top
+panel_monitor = primary
+strut_policy = follow_size
+disable_transparency = 1
+mouse_effects = 1
+font_shadow = 0
+
+button = new
+button_icon = /usr/share/myos/icons/launcher.svg
+button_tooltip = SEARCH & APPS (SUPER)
+button_lclick_command = myos-launcher
+button_padding = {sc(4)} {sc(2)}
+button_background_id = 0
+button_hover_background_id = 4
+
+execp = new
+execp_command = myos-bar-status ws
+execp_interval = 1
+execp_has_icon = 0
+execp_cache_icon = 0
+execp_continuous = 0
+execp_markup = 0
+execp_tooltip = WORKSPACE (LEFT=SWITCH / RIGHT=ALL OPEN WINDOWS / SCROLL=CYCLE)
+execp_lclick_command = myos-ws toggle
+execp_rclick_command = rofi -show window -theme ~/.config/rofi/myos.rasi
+execp_uwheel_command = myos-ws prev
+execp_dwheel_command = myos-ws next
+execp_font = JetBrains Mono Bold {scf(8)}
+execp_font_color = {ink} 100
+execp_padding = {sc(5)} {sc(2)}
+execp_background_id = 3
+
+taskbar_mode = single_desktop
+taskbar_padding = {sc(2)} {sc(2)} {sc(2)}
+taskbar_background_id = 0
+taskbar_active_background_id = 0
+taskbar_hide_different_desktop = 1
+taskbar_distribute_size = 0
+taskbar_sort_order = none
+task_align = left
+task_icon = 1
+task_text = {"0" if is_taskbar_icons_only() else "1"}
+task_centered = {"1" if is_taskbar_icons_only() else "0"}
+task_maximum_size = {sc(28) if is_taskbar_icons_only() else sc(155)} {sc(26)}
+task_padding = {sc(2) if is_taskbar_icons_only() else sc(4)} {sc(2)} {sc(2) if is_taskbar_icons_only() else sc(3)}
+task_font = JetBrains Mono Bold {scf(8)}
+task_tooltip = 1
+task_thumbnail = 1
+task_thumbnail_size = {sc(180)}
+task_font_color = {ink} 100
+task_active_font_color = {active_fg} 100
+task_background_id = 3
+task_active_background_id = 2
+task_icon_size = {sc(16) if is_taskbar_icons_only() else sc(15)}
+mouse_left = toggle_iconify
+mouse_middle = close
+mouse_right = close
+
+execp = new
+execp_command = myos-bar-status bat
+execp_interval = 12
+execp_has_icon = 0
+execp_cache_icon = 0
+execp_continuous = 0
+execp_markup = 0
+execp_tooltip = BATTERY
+execp_lclick_command = myos-quickpanel
+execp_rclick_command = myos-quickpanel
+execp_font = JetBrains Mono Bold {scf(8)}
+execp_font_color = {ink} 100
+execp_padding = {sc(5)} {sc(2)}
+execp_background_id = 3
+
+execp = new
+execp_command = myos-bar-status net
+execp_interval = 5
+execp_has_icon = 0
+execp_cache_icon = 0
+execp_continuous = 0
+execp_markup = 0
+execp_tooltip = NETWORK
+execp_lclick_command = myos-quickpanel
+execp_rclick_command = myos-quickpanel
+execp_font = JetBrains Mono Bold {scf(8)}
+execp_font_color = {ink} 100
+execp_padding = {sc(5)} {sc(2)}
+execp_background_id = 3
+
+execp = new
+execp_command = myos-bar-status bt
+execp_interval = 6
+execp_has_icon = 0
+execp_cache_icon = 0
+execp_continuous = 0
+execp_markup = 0
+execp_tooltip = BLUETOOTH
+execp_lclick_command = myos-quickpanel
+execp_rclick_command = myos-quickpanel
+execp_font = JetBrains Mono Bold {scf(8)}
+execp_font_color = {ink} 100
+execp_padding = {sc(5)} {sc(2)}
+execp_background_id = 3
+
+execp = new
+execp_command = myos-bar-status vol
+execp_interval = 2
+execp_has_icon = 0
+execp_cache_icon = 0
+execp_continuous = 0
+execp_markup = 0
+execp_tooltip = VOLUME
+execp_lclick_command = myos-quickpanel
+execp_rclick_command = myos-osd vol mute
+execp_uwheel_command = myos-osd vol +5%
+execp_dwheel_command = myos-osd vol -5%
+execp_font = JetBrains Mono Bold {scf(8)}
+execp_font_color = {ink} 100
+execp_padding = {sc(5)} {sc(2)}
+execp_background_id = 3
+
+execp = new
+execp_command = myos-bar-status bri
+execp_interval = 4
+execp_has_icon = 0
+execp_cache_icon = 0
+execp_continuous = 0
+execp_markup = 0
+execp_tooltip = BRIGHTNESS
+execp_lclick_command = myos-quickpanel
+execp_uwheel_command = myos-osd bri +5%
+execp_dwheel_command = myos-osd bri -5%
+execp_font = JetBrains Mono Bold {scf(8)}
+execp_font_color = {ink} 100
+execp_padding = {sc(5)} {sc(2)}
+execp_background_id = 3
+
+execp = new
+execp_command = myos-bar-status notif
+execp_interval = 3
+execp_has_icon = 0
+execp_cache_icon = 0
+execp_continuous = 0
+execp_markup = 0
+execp_tooltip = NOTIFICATIONS (LEFT=LOG / RIGHT=DND)
+execp_lclick_command = myos-notif
+execp_rclick_command = dunstctl set-paused toggle
+execp_font = JetBrains Mono Bold {scf(8)}
+execp_font_color = {ink} 100
+execp_padding = {sc(5)} {sc(2)}
+execp_background_id = 3
+
+button = new
+button_icon = /usr/share/myos/icons/settings.svg
+button_tooltip = STYLES & SETTINGS
+button_lclick_command = myos-settings
+button_padding = {sc(4)} {sc(2)}
+button_background_id = 0
+button_hover_background_id = 4
+
+time1_format = %H:%M
+time2_format = %d.%m.%y
+time1_font = JetBrains Mono Bold {scf(8.5)}
+time2_font = JetBrains Mono {scf(7)}
+clock_font_color = {ink} 100
+clock_padding = {sc(8)} 1
+clock_background_id = 6
+clock_lclick_command = myos-quickpanel
+clock_tooltip = %Y-%m-%d %H:%M:%S
+
+button = new
+button_icon = /usr/share/myos/icons/power.svg
+button_tooltip = POWER
+button_lclick_command = myos-power
+button_padding = {sc(4)} {sc(2)}
+button_background_id = 0
+button_hover_background_id = 4
+
+tooltip_show_timeout = 0.25
+tooltip_hide_timeout = 0.1
+tooltip_padding = {sc(6)} {sc(3)}
+tooltip_background_id = 5
+tooltip_font_color = {bg} 100
+tooltip_font = JetBrains Mono {scf(8)}
+"""
+    write_text(os.path.join(HOME, ".config", "tint2", "topbar.conf"), topbar)
+
+    autohide_line = "autohide = 1\nautohide_show_timeout = 0.0\nautohide_hide_timeout = 0.4\nautohide_height = 2\n" if dock_mode == "autohide" else "autohide = 0\n"
+    dock = f"""# My-OS Floating Bauhaus App Dock ({st["label"]})
+rounded = 0
+border_width = 2
+border_sides = TBLR
+background_color = {surf} 100
+border_color = {ink} 100
+
+rounded = 0
+border_width = 1
+border_sides = TBLR
+background_color = {accent} 100
+border_color = {ink} 100
+
+rounded = 0
+border_width = 0
+background_color = {ink} 100
+border_color = {ink} 100
+
+panel_items = L
+panel_size = 0 {sc(46)}
+panel_shrink = 1
+panel_margin = 0 {sc(8)}
+panel_padding = {sc(10)} {sc(5)} {sc(8)}
+panel_background_id = 1
+wm_menu = 0
+panel_dock = 0
+panel_position = bottom center horizontal
+panel_layer = top
+panel_monitor = primary
+strut_policy = none
+disable_transparency = 1
+mouse_effects = 1
+font_shadow = 0
+{autohide_line}
+launcher_padding = {sc(6)} {sc(2)} {sc(8)}
+launcher_background_id = 0
+launcher_icon_size = {sc(24)}
+launcher_icon_asb = 100 0 0
+launcher_icon_theme_override = 0
+launcher_tooltip = 1
+launcher_item_app = /usr/share/applications/myos-chromium.desktop
+launcher_item_app = /usr/share/applications/myos-files.desktop
+launcher_item_app = /usr/share/applications/myos-terminal.desktop
+launcher_item_app = /usr/share/applications/myos-editor.desktop
+launcher_item_app = /usr/share/applications/myos-quickpanel.desktop
+launcher_item_app = /usr/share/applications/myos-settings.desktop
+
+tooltip_show_timeout = 0.25
+tooltip_hide_timeout = 0.1
+tooltip_padding = {sc(6)} {sc(3)}
+tooltip_background_id = 3
+tooltip_font_color = {bg} 100
+tooltip_font = JetBrains Mono {scf(8)}
+"""
+    write_text(os.path.join(HOME, ".config", "tint2", "dock.conf"), dock)
+
+
+def update_rofi_dunst_gtk(st: dict) -> None:
+    rasi = f"""* {{
+    bg: {st["surface"]};
+    bg-alt: {st["bg"]};
+    fg: {st["ink"]};
+    fg-muted: {st["muted"]};
+    ochre: {st["accent"]};
+    red: {st["primary"]};
+
+    background-color: transparent;
+    text-color: @fg;
+    margin: 0;
+    padding: 0;
+}}
+
+window {{
+    width: {sc(540)}px;
+    background-color: @bg;
+    border: 3px solid;
+    border-color: @fg;
+    border-radius: 0px;
+    padding: {sc(12)}px;
+}}
+
+mainbox {{
+    spacing: {sc(10)}px;
+    children: [ inputbar, listview, mode-switcher ];
+}}
+
+inputbar {{
+    background-color: @bg-alt;
+    border: 2px solid;
+    border-color: @fg;
+    border-radius: 0px;
+    padding: {sc(8)}px {sc(10)}px;
+    spacing: {sc(8)}px;
+    children: [ prompt, entry ];
+}}
+
+prompt {{
+    text-color: @red;
+    font: "JetBrains Mono Bold {scf(11)}";
+}}
+
+entry {{
+    placeholder: "SEARCH APPS, CMD & FILES";
+    placeholder-color: @fg-muted;
+}}
+
+listview {{
+    lines: 9;
+    columns: 1;
+    fixed-height: true;
+    scrollbar: false;
+    spacing: {sc(4)}px;
+}}
+
+element {{
+    padding: {sc(7)}px {sc(10)}px;
+    border: 1px solid;
+    border-color: transparent;
+    border-radius: 0px;
+    spacing: {sc(10)}px;
+}}
+
+element selected.normal {{
+    background-color: @ochre;
+    border: 2px solid;
+    border-color: @fg;
+    text-color: #121212;
+}}
+
+element-icon {{ size: {sc(20)}px; }}
+element-text {{ vertical-align: 0.5; }}
+
+mode-switcher {{ spacing: {sc(6)}px; }}
+button {{
+    padding: {sc(5)}px {sc(8)}px;
+    background-color: @bg-alt;
+    border: 1px solid;
+    border-color: @fg;
+    font: "JetBrains Mono Bold {scf(9)}";
+}}
+button selected.normal {{
+    background-color: @ochre;
+    text-color: #121212;
+    border: 2px solid;
+}}
+"""
+    write_text(os.path.join(HOME, ".config", "rofi", "myos.rasi"), rasi)
+
+    rofi_cfg = f"""configuration {{
+    modes: "combi,drun,run,files:/usr/local/bin/myos-rofi-files,find:/usr/local/bin/myos-rofi-find,window";
+    combi-modes: "drun,run,find";
+    show-icons: true;
+    icon-theme: "{st["icon_theme"]}";
+    display-combi: ">";
+    display-drun: "APPS";
+    display-run: "CMD";
+    display-files: "FILES";
+    display-find: "SEARCH";
+    display-window: "WINDOWS";
+    drun-display-format: "{{name}}";
+    me-select-entry: "";
+    me-accept-entry: "MousePrimary";
+    click-to-exit: false;
+    font: "JetBrains Mono {scf(10.5)}";
+}}
+@theme "myos"
+"""
+    write_text(os.path.join(HOME, ".config", "rofi", "config.rasi"), rofi_cfg)
+
+    dunstrc = f"""[global]
+    monitor = 0
+    follow = mouse
+    width = ({sc(240)}, {sc(340)})
+    height = (0, {sc(110)})
+    origin = top-right
+    offset = ({sc(14)}, {sc(44)})
+    scale = 0
+    notification_limit = 4
+    history_length = 40
+    ignore_dbusclose = false
+    mouse_left_click = do_action, close_current
+    mouse_middle_click = close_all
+    progress_bar = true
+    indicate_hidden = yes
+    transparency = 0
+    separator_height = 2
+    padding = {sc(10)}
+    horizontal_padding = {sc(12)}
+    frame_width = 2
+    frame_color = "{st["ink"]}"
+    separator_color = frame
+    corner_radius = 0
+    font = JetBrains Mono {scf(9.5)}
+    format = "<b>%s</b>\\n%b"
+    icon_position = left
+    min_icon_size = {sc(20)}
+    max_icon_size = {sc(28)}
+    icon_theme = {st["icon_theme"]}
+
+[urgency_low]
+    background = "{st["bg"]}"
+    foreground = "{st["ink"]}"
+    timeout = 3
+
+[urgency_normal]
+    background = "{st["surface"]}"
+    foreground = "{st["ink"]}"
+    timeout = 5
+
+[urgency_critical]
+    background = "{st["primary"]}"
+    foreground = "#FFFFFF"
+    frame_color = "{st["ink"]}"
+    timeout = 0
+
+[myos_sounds]
+    summary = "*"
+    script = /usr/local/bin/myos-dunst-hook
+"""
+    write_text(os.path.join(HOME, ".config", "dunst", "dunstrc"), dunstrc)
+
+    sync_gtk_xsettings(st)
+
+    term_bg = st["bg"] if st["is_dark"] else "#121212"
+    term_fg = st["ink"] if st["is_dark"] else "#F6F2E8"
+    termrc = f"""[Configuration]
+FontName=JetBrains Mono {scf(10.5)}
+FontUseSystem=FALSE
+MiscAlwaysShowTabs=FALSE
+MiscBell=FALSE
+MiscBordersDirty=TRUE
+MiscCursorBlinks=FALSE
+MiscCursorShape=TERMINAL_CURSOR_SHAPE_BLOCK
+MiscDefaultGeometry=96x28
+MiscMenubarDefault=FALSE
+MiscToolbarDefault=FALSE
+MiscConfirmClose=FALSE
+ScrollingLines=5000
+ColorForeground={term_fg}
+ColorBackground={term_bg}
+ColorCursor={st["accent"]}
+ColorPalette=#121212;#DC3B26;#2A9D8F;#E6A817;#3B6FD9;#B5548C;#3C99A8;#DFD9C8;#5C584F;#EE5B47;#46B8AA;#F4BE3B;#6594F0;#D072AA;#5DB8C7;#F6F2E8
+BackgroundMode=TERMINAL_BACKGROUND_SOLID
+TabActivityColor={st["accent"]}
+"""
+    write_text(os.path.join(HOME, ".config", "xfce4", "terminal", "terminalrc"), termrc)
+
+
+def update_startpage(st: dict) -> None:
+    src = "/usr/share/myos/startpage/index.html"
+    if not os.path.exists(src):
+        return
+    html = open(src, "r", encoding="utf-8").read()
+    root_css = f""":root {{
+      --bg: {st["bg"]};
+      --surface: {st["surface"]};
+      --stone: {st["stone"]};
+      --grid: {st["grid"]};
+      --ink: {st["ink"]};
+      --muted: {st["muted"]};
+      --red: {st["primary"]};
+      --ochre: {st["accent"]};
+      --blue: {st["secondary"]};
+      --green: {st["ok"]};
+    }}"""
+    html = re.sub(r":root\s*\{.*?\}", root_css, html, count=1, flags=re.S)
+    write_text(os.path.join(CFG_DIR, "startpage.html"), html)
+
+
+def apply_all(style_name: str, dock_mode: str, regenerate_wp: bool = True, keep_custom_wp: bool = False) -> None:
+    styles = load_styles()
+    if style_name not in styles:
+        raise SystemExit(f"Unknown style: {style_name}")
+    st = styles[style_name]
+    os.makedirs(CFG_DIR, exist_ok=True)
+    write_text(os.path.join(CFG_DIR, "style"), style_name + "\n")
+    write_text(os.path.join(CFG_DIR, "dock"), dock_mode + "\n")
+
+    custom_flag = os.path.join(CFG_DIR, "custom_wallpaper")
+    wp_path = os.path.join(CFG_DIR, "wallpaper.png")
+    if not keep_custom_wp and os.path.exists(custom_flag):
+        os.remove(custom_flag)
+
+    if not (keep_custom_wp and os.path.exists(custom_flag) and os.path.exists(wp_path)):
+        prebuilt_wp = f"/usr/share/myos/wallpapers/{style_name}.png"
+        if os.path.exists(prebuilt_wp):
+            shutil.copy2(prebuilt_wp, wp_path)
+        elif regenerate_wp or not os.path.exists(wp_path):
+            subprocess.run(["python3", WALLPAPER_GEN, wp_path, "--style", style_name], check=True)
+    if os.environ.get("DISPLAY"):
+        subprocess.run(["feh", "--no-fehbg", "--bg-fill", wp_path], check=False)
+
+    update_openbox(st, dock_mode)
+    update_tint2(st, dock_mode)
+    update_rofi_dunst_gtk(st)
+    update_startpage(st)
+    sync_desktop_icons(st, wp_path)
+
+    if os.environ.get("DISPLAY"):
+        subprocess.run(["openbox", "--reconfigure"], check=False)
+        subprocess.run(["pkill", "-x", "tint2"], check=False)
+        subprocess.run(["pkill", "-x", "dunst"], check=False)
+        time.sleep(0.15)
+        subprocess.Popen(["tint2", "-c", os.path.join(HOME, ".config", "tint2", "topbar.conf")],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        if dock_mode != "none":
+            subprocess.Popen(["tint2", "-c", os.path.join(HOME, ".config", "tint2", "dock.conf")],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        subprocess.Popen(["dunst", "-conf", os.path.join(HOME, ".config", "dunst", "dunstrc")],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        subprocess.run(["notify-send", "-a", "MY-OS", "-u", "low", "-h", "string:x-dunst-stack-tag:style",
+                        "STYLE", f"{st['label']} // {dock_mode.upper()}"], check=False)
+
+
+def set_custom_wallpaper(img_path: str) -> None:
+    if not os.path.isfile(img_path):
+        raise SystemExit(f"Missing image: {img_path}")
+    os.makedirs(CFG_DIR, exist_ok=True)
+    wp_path = os.path.join(CFG_DIR, "wallpaper.png")
+    wp_tmp = f"{wp_path}.tmp.png"
+
+    # Convert any image format (png, jpg, webp, avif, bmp, gif) cleanly into real PNG for feh
+    converted = False
+    if shutil.which("ffmpeg"):
+        res = subprocess.run(
+            ["ffmpeg", "-y", "-i", img_path, "-frames:v", "1", wp_tmp],
+            capture_output=True, text=True, check=False,
+        )
+        if res.returncode == 0 and os.path.isfile(wp_tmp) and os.path.getsize(wp_tmp) > 0:
+            os.replace(wp_tmp, wp_path)
+            converted = True
+    if not converted:
+        shutil.copy2(img_path, wp_path)
+
+    write_text(os.path.join(CFG_DIR, "custom_wallpaper"), img_path + "\n")
+    styles = load_styles()
+    st = styles.get(current_style(), styles[DEFAULT_STYLE])
+    sync_desktop_icons(st, wp_path)
+    di_flag = os.path.join(CFG_DIR, "desktop_icons")
+    di_on = os.path.exists(di_flag) and open(di_flag, "r", encoding="utf-8").read().strip() == "on"
+    if os.environ.get("DISPLAY"):
+        if not di_on:
+            res_feh = subprocess.run(["feh", "--no-fehbg", "--bg-fill", wp_path], capture_output=True, text=True, check=False)
+            if res_feh.returncode != 0:
+                raise SystemExit(f"feh failed: {res_feh.stderr.strip()}")
+        subprocess.run(["notify-send", "-a", "MY-OS", "-u", "low", "-h", "string:x-dunst-stack-tag:style",
+                        "WALLPAPER", os.path.basename(img_path)], check=False)
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "current"
+    if cmd == "list":
+        for k, v in load_styles().items():
+            print(f"{k}\t{v['label']}")
+    elif cmd == "current":
+        print(f"{current_style()} {current_dock()}")
+    elif cmd == "apply":
+        sname = sys.argv[2] if len(sys.argv) > 2 else current_style()
+        dmode = sys.argv[3] if len(sys.argv) > 3 else current_dock()
+        apply_all(sname, dmode, regenerate_wp=True, keep_custom_wp=False)
+    elif cmd == "dock":
+        dmode = sys.argv[2] if len(sys.argv) > 2 else current_dock()
+        apply_all(current_style(), dmode, regenerate_wp=False, keep_custom_wp=True)
+    elif cmd in ("taskbar", "taskbar-compact"):
+        os.makedirs(CFG_DIR, exist_ok=True)
+        if cmd == "taskbar":
+            tmode = (sys.argv[2] if len(sys.argv) > 2 else DEFAULT_TASKBAR).strip().lower()
+            if tmode in ("auto", "full", "icons"):
+                write_text(os.path.join(CFG_DIR, "taskbar_mode"), tmode + "\n")
+        else:
+            cval = "1" if (len(sys.argv) > 2 and sys.argv[2] == "1") else "0"
+            write_text(os.path.join(CFG_DIR, "taskbar_compact"), cval + "\n")
+        styles = load_styles()
+        st = styles.get(current_style(), styles[DEFAULT_STYLE])
+        update_tint2(st, current_dock())
+        if os.environ.get("DISPLAY"):
+            res = subprocess.run(["pkill", "-SIGUSR1", "-x", "tint2"], check=False)
+            if res.returncode != 0:
+                subprocess.Popen(["tint2", "-c", os.path.join(HOME, ".config", "tint2", "topbar.conf")],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    elif cmd == "wallpaper":
+        img = sys.argv[2] if len(sys.argv) > 2 else ""
+        set_custom_wallpaper(img)
+    elif cmd == "sync":
+        styles = load_styles()
+        st = styles.get(current_style(), styles[DEFAULT_STYLE])
+        dock_m = current_dock()
+        update_openbox(st, dock_m)
+        update_tint2(st, dock_m)
+        update_rofi_dunst_gtk(st)
+        wp_path = os.path.join(CFG_DIR, "wallpaper.png")
+        sync_desktop_icons(st, wp_path if os.path.exists(wp_path) else "/usr/share/myos/wallpaper.png")
+        if os.environ.get("DISPLAY") and subprocess.run(["pgrep", "-x", "openbox"], stdout=subprocess.DEVNULL).returncode == 0:
+            subprocess.run(["openbox", "--reconfigure"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            if subprocess.run(["pgrep", "-x", "tint2"], stdout=subprocess.DEVNULL).returncode == 0:
+                subprocess.run(["pkill", "-x", "tint2"], check=False)
+                time.sleep(0.1)
+                subprocess.Popen(["tint2", "-c", os.path.join(HOME, ".config", "tint2", "topbar.conf")],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                if dock_m != "none":
+                    subprocess.Popen(["tint2", "-c", os.path.join(HOME, ".config", "tint2", "dock.conf")],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            if subprocess.run(["pgrep", "-x", "dunst"], stdout=subprocess.DEVNULL).returncode == 0:
+                subprocess.run(["pkill", "-x", "dunst"], check=False)
+                time.sleep(0.08)
+                subprocess.Popen(["dunst", "-conf", os.path.join(HOME, ".config", "dunst", "dunstrc")],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    else:
+        raise SystemExit("Usage: myos-style [list|current|apply <style> [dock]|dock <mode>|wallpaper <path>|sync]")

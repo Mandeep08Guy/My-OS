@@ -1,0 +1,47 @@
+#!/bin/sh
+# Fast POSIX-shell Rofi script mode baking Quick Actions & Home Files into Apps/CMD Launcher
+if [ "$#" -gt 0 ] && [ -n "$1" ]; then
+    INFO="${ROFI_INFO:-}"
+    case "$INFO" in
+        exec:*) nohup sh -c "${INFO#exec:}" </dev/null >/dev/null 2>&1 & ;;
+        open:*) nohup xdg-open "${INFO#open:}" </dev/null >/dev/null 2>&1 & ;;
+    esac
+    exit 0
+fi
+
+printf "\000prompt\037SEARCH\n"
+add_act() { printf "%s\000info\037exec:%s\037icon\037system-run\n" "$1" "$2"; }
+
+add_act "Settings: Themes & Display" "myos-settings"
+add_act "Settings: Apps & Defaults" "myos-settings --tab apps"
+add_act "Settings: Users, Time & Power" "myos-settings --tab system"
+add_act "Settings: Privacy, Access & Sounds" "myos-settings --tab privacy"
+add_act "Calculator & Web Search" "myos-search"
+add_act "Notifications & DND" "myos-notif"
+add_act "Quick Control (Wi-Fi / BT / Audio)" "myos-quickpanel"
+add_act "Screenshot & Screen Recorder" "myos-capture"
+add_act "Clipboard History" "myos-symbols clip"
+add_act "Emojis & Symbols" "myos-symbols"
+add_act "Task Manager" "myos-tasks"
+add_act "Trash & Restore" "myos-trash"
+add_act "Keyboard Shortcuts Guide" "myos-keys"
+add_act "Toggle Night Light" "myos-osd night toggle"
+add_act "Toggle Do Not Disturb (DND)" "dunstctl set-paused toggle"
+add_act "Lock Screen" "myos-lock"
+add_act "Power Menu" "myos-power"
+[ -f /run/live/medium/live/filesystem.squashfs ] && add_act "Install My-OS to Storage" "myos-install"
+
+CNT=0
+for sub in Desktop Downloads Pictures Documents Videos; do
+    DIR="$HOME/$sub"
+    [ -d "$DIR" ] || continue
+    while IFS= read -r fp; do
+        [ -n "$fp" ] || continue
+        rel="${fp#$HOME/}"
+        printf "File: ~/%s\000info\037open:%s\037icon\037text-x-generic\n" "$rel" "$fp"
+        CNT=$((CNT + 1))
+        [ "$CNT" -ge 80 ] && break 2
+    done <<EOF
+$(find "$DIR" -maxdepth 2 -type f ! -name '.*' 2>/dev/null | head -n 40)
+EOF
+done

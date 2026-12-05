@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Action
+Name=Trash & Restore (My-OS)
+Tooltip=Restore or manage trashed items
+Icon=user-trash
+Profiles=on_trash;
+
+[X-Action-Profile on_trash]
+Name=Open Trash & Restore
+Schemes=trash;file;
+Exec=myos-trash

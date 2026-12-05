@@ -1,0 +1,67 @@
+#!/bin/sh
+ME="$(id -un 2>/dev/null || echo user)"
+MULTI_ON="on"
+[ -f /etc/myos_multiuser ] && MULTI_ON="$(cat /etc/myos_multiuser 2>/dev/null || echo on)"
+USERS="$(awk -F: '$3>=1000 && $3<60000 && $1!="nobody" && $1!="guest" {print $1}' /etc/passwd)"
+
+if [ "$ME" = "guest" ]; then
+    MENU="EXIT GUEST MODE\nLOCK\nSLEEP\nPOWEROFF\nREBOOT\nRELOAD UI\nCANCEL"
+    LINES=7
+elif [ "$MULTI_ON" != "off" ]; then
+    MENU="LOCK\nSLEEP\nSWITCH USER\nGUEST MODE\nPOWEROFF\nREBOOT\nRELOAD UI\nCANCEL"
+    LINES=8
+else
+    MENU="LOCK\nSLEEP\nPOWEROFF\nREBOOT\nRELOAD UI\nCANCEL"
+    LINES=6
+fi
+
+CHOICE=$(printf "$MENU" | rofi -dmenu -i -p ">" -theme "$HOME/.config/rofi/myos.rasi" -theme-str "window { width: 280px; } listview { lines: $LINES; }")
+
+confirm_power() {
+    PROMPT="$1"
+    ACT_LBL="$2"
+    ANS=$(printf "CANCEL\n%s" "$ACT_LBL" | rofi -dmenu -i -p "$PROMPT" -theme "$HOME/.config/rofi/myos.rasi" -theme-str 'window { width: 280px; } listview { lines: 2; }')
+    [ "$ANS" = "$ACT_LBL" ]
+}
+
+case "$CHOICE" in
+    "LOCK")
+        exec myos-lock
+        ;;
+    "SLEEP")
+        myos-lock &
+        sleep 0.4
+        exec systemctl suspend
+        ;;
+    "EXIT GUEST MODE")
+        TARGET="$(cat /etc/myos_primary_user 2>/dev/null | tr -d '[:space:]')"
+        [ -n "$TARGET" ] || TARGET="$(printf "%s\n" "$USERS" | head -n1)"
+        if [ -n "$TARGET" ] && pkexec /usr/local/bin/myos-switch-user "$TARGET"; then
+            openbox --exit
+        fi
+        ;;
+    "GUEST MODE")
+        if pkexec /usr/local/bin/myos-switch-user guest; then
+            openbox --exit
+        fi
+        ;;
+    "SWITCH USER")
+        TARGET=$(printf "%s\nguest\n" "$USERS" | awk 'NF && !seen[$0]++' | rofi -dmenu -i -p "USER>" -theme "$HOME/.config/rofi/myos.rasi" -theme-str 'window { width: 280px; } listview { lines: 6; }')
+        if [ -n "$TARGET" ] && pkexec /usr/local/bin/myos-switch-user "$TARGET"; then
+            openbox --exit
+        fi
+        ;;
+    "POWEROFF")
+        if confirm_power "SHUT DOWN?>" "CONFIRM POWEROFF"; then
+            exec systemctl poweroff
+        fi
+        ;;
+    "REBOOT")
+        if confirm_power "RESTART?>" "CONFIRM REBOOT"; then
+            exec systemctl reboot
+        fi
+        ;;
+    "RELOAD UI")
+        openbox --restart
+        ;;
+esac

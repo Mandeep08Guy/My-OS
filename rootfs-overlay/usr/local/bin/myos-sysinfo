@@ -1,0 +1,10 @@
+#!/bin/sh
+printf "OS       My-OS 1.0 (x86_64)\n"
+printf "KERNEL   %s\n" "$(uname -srm)"
+printf "HOST     %s\n" "$(hostname)"
+printf "CPU      %s\n" "$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)"
+printf "MEM      %s\n" "$(free -h | awk '/^Mem:/ {print $3 " / " $2}')"
+printf "UPTIME   %s\n" "$(uptime -p)"
+printf "DISPLAY  %s\n" "${DISPLAY:-tty} ($(xrandr --current 2>/dev/null | awk '/\*/ {print $1; exit}' || echo 'tty'))"
+printf "NET      %s\n" "$(ip -brief -4 addr 2>/dev/null | awk '$1!="lo" {printf "%s=%s ", $1, $3}')"
+printf "\n"

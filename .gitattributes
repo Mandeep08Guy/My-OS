@@ -1,0 +1,11 @@
+# Keep Linux/Unix LF line endings cleanly across Windows and WSL2
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.svg binary
+*.wav binary
+*.ico binary
+*.woff2 binary
+*.ttf binary

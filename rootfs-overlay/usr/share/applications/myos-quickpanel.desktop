@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Quick Panel
+Exec=myos-quickpanel
+Icon=/usr/share/myos/icons/control.svg
+Terminal=false
+Type=Application
+Categories=System;Settings;
+StartupNotify=false

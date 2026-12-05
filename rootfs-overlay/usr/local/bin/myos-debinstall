@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""My-OS Lightweight .deb Package Installer — supports All Users (apt) or This User Only (isolated home unpack)."""
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+
+sys.path.insert(0, "/usr/local/lib")
+try:
+    from myos_scale import apply_window_scale, scale_css
+except Exception:
+    scale_css = lambda s, _=None: s
+    apply_window_scale = lambda w, ww, hh, _=None: w.set_default_size(ww, hh)
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
+
+HOME = os.path.expanduser("~")
+CFG_DIR = os.path.join(HOME, ".config", "myos")
+STYLES_JSON = "/usr/share/myos/styles.json"
+
+
+def load_style() -> dict:
+    with open(STYLES_JSON, "r", encoding="utf-8") as f:
+        styles = json.load(f)
+    p = os.path.join(CFG_DIR, "style")
+    name = open(p, encoding="utf-8").read().strip() if os.path.exists(p) else "bauhaus-paper"
+    return styles.get(name, styles["bauhaus-paper"])
+
+
+def is_multiuser_enabled() -> bool:
+    if os.path.exists("/etc/myos_multiuser"):
+        try:
+            return open("/etc/myos_multiuser", "r", encoding="utf-8").read().strip().lower() != "off"
+        except OSError:
+            pass
+    return True
+
+
+def install_deb_local(deb_path: str, log_cb) -> int:
+    """Extract .deb strictly into ~/.local/myos-apps/<pkg> for current user only without system-wide install."""
+    res_p = subprocess.run(["dpkg-deb", "-f", deb_path, "Package"], capture_output=True, text=True, check=False)
+    pkg = re.sub(r"[^a-z0-9+.=-]", "", (res_p.stdout or "").strip().lower())
+    if not pkg:
+        log_cb("ERR: Could not determine package name from .deb")
+        return 1
+
+    app_root = os.path.join(HOME, ".local", "myos-apps", pkg)
+    if os.path.exists(app_root):
+        shutil.rmtree(app_root, ignore_errors=True)
+    os.makedirs(app_root, exist_ok=True)
+    log_cb(f">>> Unpacking {os.path.basename(deb_path)} into {app_root} (this user only)...")
+    res_x = subprocess.run(["dpkg-deb", "-x", deb_path, app_root], capture_output=True, text=True, check=False)
+    if res_x.returncode != 0:
+        log_cb(res_x.stderr or "dpkg-deb -x failed")
+        return res_x.returncode
+
+    bin_local = os.path.join(HOME, ".local", "bin")
+    os.makedirs(bin_local, exist_ok=True)
+    for bsub in ("usr/bin", "usr/games", "usr/local/bin", "bin"):
+        bdir = os.path.join(app_root, bsub)
+        if os.path.isdir(bdir):
+            for fn in os.listdir(bdir):
+                src = os.path.join(bdir, fn)
+                if os.path.isfile(src) or os.path.islink(src):
+                    dst = os.path.join(bin_local, fn)
+                    if os.path.lexists(dst):
+                        os.unlink(dst)
+                    os.symlink(src, dst)
+
+    desk_dst_dir = os.path.join(HOME, ".local", "share", "applications")
+    os.makedirs(desk_dst_dir, exist_ok=True)
+    for dsub in ("usr/share/applications", "usr/local/share/applications"):
+        ddir = os.path.join(app_root, dsub)
+        if not os.path.isdir(ddir):
+            continue
+        for dp in glob.glob(os.path.join(ddir, "*.desktop")):
+            txt = open(dp, "r", encoding="utf-8", errors="ignore").read()
+            new_lines = []
+            for line in txt.splitlines():
+                if line.startswith("Exec="):
+                    cmd_str = line.split("=", 1)[1].strip()
+                    try:
+                        toks = shlex.split(cmd_str)
+                    except Exception:
+                        toks = cmd_str.split()
+                    if toks:
+                        cmd0 = toks[0]
+                        cand_abs = os.path.join(app_root, cmd0.lstrip("/")) if cmd0.startswith("/") else os.path.join(app_root, "usr", "bin", cmd0)
+                        if not os.path.exists(cand_abs):
+                            for probe in (os.path.join(app_root, "usr", "games", cmd0), os.path.join(app_root, "opt"), os.path.join(bin_local, os.path.basename(cmd0))):
+                                if os.path.exists(probe):
+                                    cand_abs = probe
+                                    break
+                        if os.path.isfile(cand_abs):
+                            toks[0] = cand_abs
+                    line = "Exec=" + " ".join(toks)
+                elif line.startswith("Icon="):
+                    ic = line.split("=", 1)[1].strip()
+                    if ic.startswith("/") and os.path.exists(os.path.join(app_root, ic.lstrip("/"))):
+                        line = "Icon=" + os.path.join(app_root, ic.lstrip("/"))
+                new_lines.append(line)
+            new_lines.append(f"X-MyOS-LocalPkg={pkg}")
+            out_dp = os.path.join(desk_dst_dir, f"myos-local-{pkg}-{os.path.basename(dp)}")
+            with open(out_dp, "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(new_lines) + "\n")
+            os.chmod(out_dp, 0o644)
+            log_cb(f">>> Registered launcher: {os.path.basename(out_dp)}")
+
+    subprocess.run(["update-desktop-database", desk_dst_dir], check=False)
+    log_cb(">>> Local per-user installation finished (isolated to this account).")
+    return 0
+
+
+class DebInstaller(Gtk.Window):
+    def __init__(self, deb_path: str | None) -> None:
+        super().__init__(title="MY-OS // DEB INSTALLER")
+        self.st = load_style()
+        multi_on = is_multiuser_enabled()
+        apply_window_scale(self, 560, 440 if multi_on else 400)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.deb_path = os.path.abspath(deb_path) if deb_path else None
+        self.installing = False
+
+        self.apply_css()
+        self.connect("destroy", Gtk.main_quit)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.get_style_context().add_class("app-root")
+        self.add(root)
+
+        self.info_lbl = Gtk.Label(label="")
+        self.info_lbl.set_xalign(0)
+        self.info_lbl.set_line_wrap(True)
+        info_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        info_card.get_style_context().add_class("card")
+        info_card.pack_start(self.info_lbl, False, False, 0)
+        root.pack_start(info_card, False, False, 0)
+
+        self.rb_all = Gtk.RadioButton.new_with_label(None, "ALL USERS (SYSTEM-WIDE APT + DEPENDENCIES)")
+        self.rb_local = Gtk.RadioButton.new_with_label_from_widget(self.rb_all, "THIS USER ONLY (ISOLATED ~/.local/myos-apps)")
+        if multi_on:
+            sc_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            sc_card.get_style_context().add_class("card")
+            sc_lbl = Gtk.Label(label="INSTALL FOR WHICH USERS?", xalign=0)
+            sc_card.pack_start(sc_lbl, False, False, 0)
+            sc_card.pack_start(self.rb_all, False, False, 0)
+            sc_card.pack_start(self.rb_local, False, False, 0)
+            root.pack_start(sc_card, False, False, 0)
+
+        self.log_tv = Gtk.TextView()
+        self.log_tv.set_editable(False)
+        self.log_tv.set_cursor_visible(False)
+        self.log_buf = self.log_tv.get_buffer()
+        sc = Gtk.ScrolledWindow()
+        sc.add(self.log_tv)
+        log_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        log_card.get_style_context().add_class("card")
+        log_card.pack_start(sc, True, True, 0)
+        root.pack_start(log_card, True, True, 0)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.pick_btn = Gtk.Button(label="OPEN .DEB")
+        self.pick_btn.connect("clicked", self.on_pick)
+        self.inst_btn = Gtk.Button(label="INSTALL")
+        self.inst_btn.get_style_context().add_class("btn-accent")
+        self.inst_btn.connect("clicked", self.on_install)
+        close_btn = Gtk.Button(label="CLOSE")
+        close_btn.connect("clicked", lambda *_: Gtk.main_quit())
+        btn_row.pack_start(self.pick_btn, False, False, 0)
+        btn_row.pack_end(close_btn, False, False, 0)
+        btn_row.pack_end(self.inst_btn, False, False, 0)
+        root.pack_start(btn_row, False, False, 0)
+
+        self.show_all()
+        if not self.deb_path or not os.path.isfile(self.deb_path):
+            self.on_pick()
+        else:
+            self.inspect_deb()
+
+    def apply_css(self) -> None:
+        st = self.st
+        css = f"""
+        * {{ border-radius: 0px; font-family: "JetBrains Mono", monospace; font-size: 11px; }}
+        .app-root {{ background: {st["bg"]}; color: {st["ink"]}; padding: 12px; }}
+        .card {{ background: {st["surface"]}; border: 2px solid {st["ink"]}; padding: 10px; }}
+        textview, textview text {{ background: {st["surface"]}; color: {st["ink"]}; font-size: 10px; }}
+        button {{ background: {st["surface"]}; color: {st["ink"]}; border: 2px solid {st["ink"]}; padding: 6px 14px; font-weight: 700; }}
+        button:hover {{ background: {st["accent"]}; color: #121212; }}
+        .btn-accent {{ background: {st["accent"]}; color: #121212; }}
+        """
+        prov = Gtk.CssProvider()
+        prov.load_from_data(scale_css(css).encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def append_log(self, line: str) -> None:
+        it = self.log_buf.get_end_iter()
+        self.log_buf.insert(it, line + "\n")
+        mark = self.log_buf.create_mark(None, self.log_buf.get_end_iter(), False)
+        self.log_tv.scroll_to_mark(mark, 0.0, False, 0.0, 0.0)
+
+    def on_pick(self, *_) -> None:
+        dlg = Gtk.FileChooserDialog(title="SELECT .DEB PACKAGE", parent=self, action=Gtk.FileChooserAction.OPEN)
+        dlg.add_buttons("CANCEL", Gtk.ResponseType.CANCEL, "OPEN", Gtk.ResponseType.OK)
+        flt = Gtk.FileFilter()
+        flt.set_name("Debian Packages (*.deb)")
+        flt.add_pattern("*.deb")
+        dlg.add_filter(flt)
+        dl_dir = os.path.join(HOME, "Downloads")
+        if os.path.isdir(dl_dir):
+            dlg.set_current_folder(dl_dir)
+        resp = dlg.run()
+        fn = dlg.get_filename() if resp == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        if fn:
+            self.deb_path = os.path.abspath(fn)
+            self.inspect_deb()
+
+    def inspect_deb(self) -> None:
+        if not self.deb_path or not os.path.isfile(self.deb_path):
+            self.info_lbl.set_text("NO .DEB FILE SELECTED")
+            self.inst_btn.set_sensitive(False)
+            return
+        res = subprocess.run(
+            ["dpkg-deb", "-f", self.deb_path, "Package", "Version", "Architecture", "Description"],
+            capture_output=True, text=True, check=False,
+        )
+        if res.returncode != 0:
+            self.info_lbl.set_text(f"INVALID .DEB: {os.path.basename(self.deb_path)}")
+            self.inst_btn.set_sensitive(False)
+            return
+        size_mb = os.path.getsize(self.deb_path) / (1024.0 * 1024.0)
+        self.info_lbl.set_text(f"FILE: {os.path.basename(self.deb_path)} ({size_mb:.2f} MB)\n{res.stdout.strip()}")
+        self.inst_btn.set_sensitive(True)
+
+    def on_install(self, *_) -> None:
+        if self.installing or not self.deb_path:
+            return
+        self.installing = True
+        self.inst_btn.set_sensitive(False)
+        self.pick_btn.set_sensitive(False)
+        self.log_buf.set_text("")
+        deb = self.deb_path
+        local_only = self.rb_local.get_active()
+
+        def stream_cmd(cmd: list[str]) -> int:
+            env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                GLib.idle_add(self.append_log, line.rstrip("\n"))
+            return proc.wait()
+
+        def work():
+            if local_only:
+                rc = install_deb_local(deb, lambda msg: GLib.idle_add(self.append_log, msg))
+            else:
+                GLib.idle_add(self.append_log, f">>> Requesting admin approval and installing {deb} system-wide...")
+                rc = stream_cmd(["pkexec", "/usr/local/bin/myos-admin", "install-deb", deb])
+            if rc == 0:
+                GLib.idle_add(self.append_log, ">>> INSTALLED SUCCESSFULLY (App launcher updated)")
+                subprocess.run(["notify-send", "-a", "MY-OS", "-u", "low", "PACKAGE INSTALLED", os.path.basename(deb)], check=False)
+            else:
+                GLib.idle_add(self.append_log, f">>> INSTALL FAILED / CANCELLED (exit={rc})")
+            GLib.idle_add(self.finish_install, rc == 0)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def finish_install(self, ok: bool) -> None:
+        self.installing = False
+        self.pick_btn.set_sensitive(True)
+        self.inst_btn.set_label("INSTALLED" if ok else "RETRY")
+        self.inst_btn.set_sensitive(True)
+
+
+if __name__ == "__main__":
+    arg = sys.argv[1] if len(sys.argv) > 1 else None
+    DebInstaller(arg)
+    Gtk.main()

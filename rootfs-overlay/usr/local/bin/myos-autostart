@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""My-OS Startup Application Runner — launches user-enabled entries from ~/.config/myos/startup.json."""
+import json
+import os
+import shlex
+import subprocess
+import sys
+
+HOME = os.path.expanduser("~")
+CFG_PATH = os.path.join(HOME, ".config", "myos", "startup.json")
+
+
+def load_startup() -> list[dict]:
+    if not os.path.exists(CFG_PATH):
+        return []
+    try:
+        data = json.load(open(CFG_PATH, "r", encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_startup(items: list[dict]) -> None:
+    os.makedirs(os.path.dirname(CFG_PATH), exist_ok=True)
+    with open(CFG_PATH, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(items, f, indent=2)
+
+
+def run_enabled() -> None:
+    for item in load_startup():
+        if not item.get("enabled"):
+            continue
+        cmd_s = str(item.get("exec", "")).strip()
+        if not cmd_s:
+            continue
+        try:
+            argv = [a for a in shlex.split(cmd_s) if not a.startswith("%")]
+            if argv:
+                subprocess.Popen(
+                    argv,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--list":
+        print(json.dumps(load_startup(), indent=2))
+    else:
+        run_enabled()

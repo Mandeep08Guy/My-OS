@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""My-OS Neo-Brutalist Boot Login & Live-Clock X11 Lockscreen."""
+import errno
+import getpass
+import glob
+import json
+import os
+import pty
+import select
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, "/usr/local/lib")
+try:
+    from myos_scale import scale_css
+except Exception:
+    scale_css = lambda s, _=None: s
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
+
+HOME = os.path.expanduser("~")
+CFG_DIR = os.path.join(HOME, ".config", "myos")
+STYLES_JSON = "/usr/share/myos/styles.json"
+
+
+def read_battery_text() -> str:
+    for bat in sorted(glob.glob("/sys/class/power_supply/BAT*")):
+        cap_p = os.path.join(bat, "capacity")
+        stat_p = os.path.join(bat, "status")
+        if not os.path.isfile(cap_p):
+            continue
+        try:
+            cap = open(cap_p, "r", encoding="utf-8").read().strip()
+            stat = open(stat_p, "r", encoding="utf-8").read().strip() if os.path.isfile(stat_p) else "Unknown"
+            if cap.isdigit():
+                if stat == "Charging":
+                    return f"CHG:{cap}%"
+                if stat == "Full":
+                    return "BAT:100%"
+                return f"BAT:{cap}%"
+        except OSError:
+            pass
+    return "BAT:--"
+
+
+def load_style() -> dict:
+    with open(STYLES_JSON, "r", encoding="utf-8") as f:
+        styles = json.load(f)
+    p = os.path.join(CFG_DIR, "style")
+    name = open(p, encoding="utf-8").read().strip() if os.path.exists(p) else "bauhaus-paper"
+    return styles.get(name, styles["bauhaus-paper"])
+
+
+def verify_pam_password(username: str, password: str) -> bool:
+    """Authenticate password against Linux PAM via su over pty (ignores sudo NOPASSWD)."""
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.environ["LC_ALL"] = "C"
+        os.execvp("su", ["su", "-c", "true", username])
+        os._exit(127)
+
+    sent = False
+    deadline = time.monotonic() + 5.0
+    buf = b""
+    try:
+        while time.monotonic() < deadline:
+            r, _, _ = select.select([fd], [], [], 0.25)
+            if fd in r:
+                try:
+                    chunk = os.read(fd, 1024)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        break
+                    raise
+                if not chunk:
+                    break
+                buf += chunk
+                if not sent and b":" in buf:
+                    os.write(fd, (password + "\n").encode("utf-8"))
+                    sent = True
+            else:
+                res_pid, status = os.waitpid(pid, os.WNOHANG)
+                if res_pid == pid:
+                    return os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        _, status = os.waitpid(pid, 0)
+        return os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+    except ChildProcessError:
+        return False
+
+
+class LockWindow(Gtk.Window):
+    def __init__(self, boot_mode: bool = False) -> None:
+        super().__init__(title="MY-OS // AUTH")
+        self.boot_mode = boot_mode
+        self.user = getpass.getuser()
+        self.st = load_style()
+        self.grab_tries = 0
+        self.checking = False
+
+        disp = Gdk.Display.get_default()
+        mon = disp.get_primary_monitor() or disp.get_monitor(0)
+        geo = mon.get_geometry()
+        self.set_default_size(geo.width, geo.height)
+        self.move(geo.x, geo.y)
+        self.set_decorated(False)
+        self.set_keep_above(True)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_app_paintable(False)
+
+        self.apply_css()
+        if not self.boot_mode:
+            self.connect("realize", self.on_realize_lock)
+        else:
+            self.connect("delete-event", lambda *_: True)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        outer.get_style_context().add_class("lock-bg")
+        self.add(outer)
+
+        top_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        top_bar.get_style_context().add_class("top-strip")
+        os_lbl = Gtk.Label(label="MY-OS 1.0 // SESSION LOCK" if not boot_mode else "MY-OS 1.0 // BOOT AUTH")
+        os_lbl.get_style_context().add_class("strip-lbl")
+        top_bar.pack_start(os_lbl, False, False, 0)
+        self.top_date = Gtk.Label(label="")
+        self.top_date.get_style_context().add_class("strip-lbl")
+        self.top_bat = Gtk.Label(label="")
+        self.top_bat.get_style_context().add_class("strip-lbl")
+        top_bar.pack_end(self.top_date, False, False, 0)
+        top_bar.pack_end(self.top_bat, False, False, 10)
+        outer.pack_start(top_bar, False, False, 0)
+
+        center = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        center.set_valign(Gtk.Align.CENTER)
+        center.set_halign(Gtk.Align.CENTER)
+
+        # Live Clock Card
+        clk_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        clk_card.get_style_context().add_class("card")
+        clk_card.set_size_request(380, -1)
+
+        sw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        for col in (self.st["primary"], self.st["accent"], self.st["secondary"], self.st["ink"]):
+            b = Gtk.Box()
+            b.set_size_request(24, 10)
+            sp = Gtk.CssProvider()
+            sp.load_from_data(f"* {{ background-color: {col}; border: 2px solid {self.st['ink']}; }}".encode("utf-8"))
+            b.get_style_context().add_provider(sp, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            sw_row.pack_start(b, False, False, 0)
+        clk_card.pack_start(sw_row, False, False, 0)
+
+        self.clock_lbl = Gtk.Label(label="00:00:00")
+        self.clock_lbl.get_style_context().add_class("big-clock")
+        self.clock_lbl.set_xalign(0)
+        self.date_lbl = Gtk.Label(label="")
+        self.date_lbl.get_style_context().add_class("muted")
+        self.date_lbl.set_xalign(0)
+        clk_card.pack_start(self.clock_lbl, False, False, 0)
+        clk_card.pack_start(self.date_lbl, False, False, 0)
+        center.pack_start(clk_card, False, False, 0)
+
+        # Auth Card
+        auth_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        auth_card.get_style_context().add_class("card")
+        auth_card.set_size_request(380, -1)
+
+        u_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        u_lbl = Gtk.Label(label=f"ACCOUNT: {self.user}")
+        u_lbl.get_style_context().add_class("sec-hdr")
+        u_row.pack_start(u_lbl, False, False, 0)
+        multi_on = not (os.path.exists("/etc/myos_multiuser") and open("/etc/myos_multiuser", encoding="utf-8").read().strip().lower() == "off")
+        humans = []
+        try:
+            for line in open("/etc/passwd", encoding="utf-8"):
+                parts = line.strip().split(":")
+                if len(parts) >= 3 and 1000 <= int(parts[2]) < 60000 and parts[0] not in ("nobody", "guest"):
+                    humans.append(parts[0])
+        except Exception:
+            pass
+        others = [u for u in humans if u != self.user]
+        if self.boot_mode and multi_on:
+            gst_btn = Gtk.Button(label="GUEST")
+            gst_btn.connect("clicked", lambda *_: self.on_switch_target("guest"))
+            u_row.pack_end(gst_btn, False, False, 0)
+            if others:
+                nxt = others[0]
+                sw_btn = Gtk.Button(label=f"SWITCH -> {nxt}" if len(others) == 1 else "SWITCH USER")
+                sw_btn.connect("clicked", lambda *_: self.on_switch_boot_user(humans))
+                u_row.pack_end(sw_btn, False, False, 0)
+        pw_changed_marker = os.path.join(CFG_DIR, ".pw_changed")
+        is_live_media = os.path.exists("/run/live/medium/live/filesystem.squashfs") or os.path.exists("/run/live/medium_dev")
+        if self.boot_mode and self.user == "user" and is_live_media and not os.path.exists(pw_changed_marker):
+            hint = Gtk.Label(label="LIVE PASS: user")
+            hint.get_style_context().add_class("muted")
+            u_row.pack_end(hint, False, False, 0)
+        auth_card.pack_start(u_row, False, False, 0)
+
+        self.is_guest = self.user == "guest"
+        self.entry = Gtk.Entry()
+        self.entry.set_visibility(False)
+        self.entry.set_input_hints(Gtk.InputHints.NO_EMOJI)
+        self.entry.set_placeholder_text("ENTER PASSWORD")
+        self.entry.connect("activate", self.on_submit)
+        show_chk = Gtk.CheckButton(label="SHOW")
+        show_chk.connect("toggled", lambda c: self.entry.set_visibility(c.get_active()))
+        if self.is_guest:
+            g_note = Gtk.Label(label="GUEST ACCOUNT HAS NO PASSWORD", xalign=0)
+            g_note.get_style_context().add_class("muted")
+            auth_card.pack_start(g_note, False, False, 0)
+            self.connect("key-press-event", self._on_guest_key)
+        else:
+            auth_card.pack_start(self.entry, False, False, 0)
+
+        act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.status_lbl = Gtk.Label(label="")
+        self.status_lbl.get_style_context().add_class("err-lbl")
+        self.unlock_btn = Gtk.Button(label="RESUME GUEST" if self.is_guest else ("ENTER" if boot_mode else "UNLOCK"))
+        self.unlock_btn.get_style_context().add_class("btn-accent")
+        self.unlock_btn.connect("clicked", self.on_submit)
+        if not self.is_guest:
+            act_row.pack_start(show_chk, False, False, 0)
+        act_row.pack_start(self.status_lbl, True, True, 0)
+        act_row.pack_end(self.unlock_btn, False, False, 0)
+        auth_card.pack_start(act_row, False, False, 0)
+
+        # Inline power confirmation bar (safe inside grabbed lockscreen; never deadlocks on external modals)
+        self._pending_pwr_action = ""
+        self.pwr_confirm_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.pwr_confirm_lbl = Gtk.Label(label="", xalign=0)
+        self.pwr_confirm_lbl.get_style_context().add_class("err-lbl")
+        pwr_cancel = Gtk.Button(label="CANCEL")
+        pwr_cancel.connect("clicked", lambda *_: self.pwr_confirm_box.hide())
+        self.pwr_yes_btn = Gtk.Button(label="CONFIRM")
+        self.pwr_yes_btn.get_style_context().add_class("btn-danger")
+        self.pwr_yes_btn.connect("clicked", self._exec_confirmed_power)
+        self.pwr_confirm_box.pack_start(self.pwr_confirm_lbl, True, True, 0)
+        self.pwr_confirm_box.pack_end(self.pwr_yes_btn, False, False, 0)
+        self.pwr_confirm_box.pack_end(pwr_cancel, False, False, 0)
+        self.pwr_confirm_box.set_no_show_all(True)
+        auth_card.pack_start(self.pwr_confirm_box, False, False, 0)
+
+        # Power options (Sleep direct; Restart & Power Off guarded by inline confirmation)
+        pwr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        sl = Gtk.Button(label="SLEEP")
+        sl.connect("clicked", lambda *_: subprocess.Popen(["systemctl", "suspend"]))
+        rb = Gtk.Button(label="RESTART")
+        rb.connect("clicked", lambda *_: self.prompt_power_confirm("reboot", "CONFIRM RESTART?"))
+        po = Gtk.Button(label="POWER OFF")
+        po.get_style_context().add_class("btn-danger")
+        po.connect("clicked", lambda *_: self.prompt_power_confirm("poweroff", "CONFIRM POWER OFF?"))
+        pwr_row.pack_start(sl, True, True, 0)
+        pwr_row.pack_start(rb, True, True, 0)
+        pwr_row.pack_start(po, True, True, 0)
+        auth_card.pack_start(pwr_row, False, False, 0)
+
+        if self.is_guest:
+            ex_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            prim = open("/etc/myos_primary_user", encoding="utf-8").read().strip() if os.path.exists("/etc/myos_primary_user") else ""
+            if prim not in humans:
+                prim = humans[0] if humans else "user"
+            ex_btn = Gtk.Button(label=f"EXIT GUEST -> {prim}")
+            ex_btn.connect("clicked", lambda _b, t=prim: self.on_switch_target(t))
+            ex_row.pack_start(ex_btn, True, True, 0)
+            auth_card.pack_start(ex_row, False, False, 0)
+        elif not self.boot_mode and multi_on:
+            sw_lock_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            for lbl_txt, act_target in [("GUEST MODE", "guest")] + ([("SWITCH USER", None)] if others else []):
+                b = Gtk.Button(label=lbl_txt)
+                if act_target:
+                    b.connect("clicked", lambda *_: self.on_switch_target("guest"))
+                else:
+                    b.connect("clicked", lambda *_: self.on_switch_boot_user(humans))
+                sw_lock_row.pack_start(b, True, True, 0)
+            auth_card.pack_start(sw_lock_row, False, False, 0)
+
+        center.pack_start(auth_card, False, False, 0)
+        outer.pack_start(center, True, True, 0)
+
+        self.tick_clock()
+        GLib.timeout_add(1000, self.tick_clock)
+        self.show_all()
+        self.resize(geo.width, geo.height)
+        self.present_with_time(Gdk.CURRENT_TIME)
+        (self.unlock_btn if self.is_guest else self.entry).grab_focus()
+
+    def apply_css(self) -> None:
+        st = self.st
+        css = f"""
+        * {{ border-radius: 0px; font-family: "JetBrains Mono", monospace; }}
+        .lock-bg {{ background: {st["bg"]}; color: {st["ink"]}; }}
+        .top-strip {{ background: {st["stone"]}; border-bottom: 2px solid {st["ink"]}; padding: 8px 14px; }}
+        .strip-lbl {{ color: {st["ink"]}; font-size: 11px; font-weight: 700; }}
+        .card {{ background: {st["surface"]}; border: 3px solid {st["ink"]}; padding: 16px; }}
+        .big-clock {{ color: {st["ink"]}; font-size: 44px; font-weight: 800; }}
+        .sec-hdr {{ color: {st["ink"]}; font-size: 12px; font-weight: 800; }}
+        .muted {{ color: {st["muted"]}; font-size: 10px; font-weight: 700; }}
+        .err-lbl {{ color: {st["primary"]}; font-size: 11px; font-weight: 700; }}
+        entry {{ background: {st["bg"]}; color: {st["ink"]}; border: 2px solid {st["ink"]}; padding: 8px 10px; font-size: 12px; font-weight: 700; }}
+        button {{ background: {st["bg"]}; color: {st["ink"]}; border: 2px solid {st["ink"]}; padding: 6px 14px; font-size: 11px; font-weight: 700; }}
+        button:hover {{ background: {st["accent"]}; color: #121212; }}
+        .btn-accent {{ background: {st["accent"]}; color: #121212; }}
+        .btn-danger {{ background: {st["primary"]}; color: #FFFFFF; }}
+        checkbutton label {{ color: {st["ink"]}; font-size: 10px; font-weight: 700; }}
+        """
+        prov = Gtk.CssProvider()
+        prov.load_from_data(scale_css(css).encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def on_realize_lock(self, *_):
+        gdk_win = self.get_window()
+        if gdk_win:
+            gdk_win.set_override_redirect(True)
+            GLib.idle_add(self.try_grab)
+
+    def try_grab(self) -> bool:
+        gdk_win = self.get_window()
+        seat = Gdk.Display.get_default().get_default_seat()
+        if gdk_win and seat:
+            st = seat.grab(gdk_win, Gdk.SeatCapabilities.ALL, True, None, None, None)
+            if st == Gdk.GrabStatus.SUCCESS:
+                self.close_sleep_fd()
+                (self.unlock_btn if self.is_guest else self.entry).grab_focus()
+                return False
+        self.grab_tries += 1
+        if self.grab_tries < 20:
+            GLib.timeout_add(100, self.try_grab)
+            return False
+        # Safety fallback if seat grab stayed blocked
+        self.close_sleep_fd()
+        if shutil.which("i3lock"):
+            os.execvp("i3lock", ["i3lock", "-n", "-c", self.st["bg"].lstrip("#")])
+        return False
+
+    @staticmethod
+    def close_sleep_fd() -> None:
+        fd_str = os.environ.pop("XSS_SLEEP_LOCK_FD", "")
+        if fd_str.isdigit():
+            try:
+                os.close(int(fd_str))
+            except OSError:
+                pass
+
+    def tick_clock(self) -> bool:
+        self.clock_lbl.set_text(time.strftime("%H:%M:%S"))
+        dstr = time.strftime("%a %d %b %Y").upper()
+        self.date_lbl.set_text(dstr)
+        self.top_date.set_text(dstr)
+        self.top_bat.set_text(read_battery_text())
+        return True
+
+    def _on_guest_key(self, _w, ev) -> bool:
+        if ev.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self.on_submit()
+            return True
+        return False
+
+    def prompt_power_confirm(self, action: str, prompt: str) -> None:
+        self._pending_pwr_action = action
+        self.pwr_confirm_lbl.set_text(prompt)
+        self.pwr_yes_btn.set_label("CONFIRM RESTART" if action == "reboot" else "CONFIRM POWER OFF")
+        self.pwr_confirm_box.set_no_show_all(False)
+        self.pwr_confirm_box.show_all()
+
+    def _exec_confirmed_power(self, *_) -> None:
+        if self._pending_pwr_action in ("reboot", "poweroff"):
+            subprocess.Popen(["systemctl", self._pending_pwr_action])
+
+    def on_switch_target(self, target: str) -> None:
+        res = subprocess.run(["pkexec", "/usr/local/bin/myos-switch-user", target], check=False)
+        if res.returncode == 0:
+            if not self.boot_mode:
+                seat = Gdk.Display.get_default().get_default_seat()
+                if seat:
+                    seat.ungrab()
+                subprocess.Popen(["openbox", "--exit"])
+                return
+            os._exit(42)
+        self.status_lbl.set_text("SWITCH FAILED")
+
+    def on_switch_boot_user(self, humans: list[str]) -> None:
+        others = [u for u in humans if u != self.user]
+        if not others:
+            return
+        if len(others) == 1:
+            target = others[0]
+        else:
+            seat = Gdk.Display.get_default().get_default_seat()
+            if not self.boot_mode and seat:
+                seat.ungrab()
+            dlg = Gtk.Dialog(title="SWITCH ACCOUNT", transient_for=self, modal=True)
+            area = dlg.get_content_area()
+            area.set_spacing(6)
+            area.set_border_width(12)
+            picked = [others[0]]
+            for u in others:
+                b = Gtk.Button(label=f"SIGN IN AS: {u}")
+                b.connect("clicked", lambda _b, nm=u: (picked.__setitem__(0, nm), dlg.response(Gtk.ResponseType.OK)))
+                area.pack_start(b, False, False, 0)
+            dlg.add_button("CANCEL", Gtk.ResponseType.CANCEL)
+            dlg.show_all()
+            resp = dlg.run()
+            dlg.destroy()
+            if resp != Gtk.ResponseType.OK:
+                if not self.boot_mode:
+                    self.grab_tries = 0
+                    GLib.idle_add(self.try_grab)
+                return
+            target = picked[0]
+        self.on_switch_target(target)
+
+    def on_submit(self, *_) -> None:
+        if self.checking:
+            return
+        if self.is_guest:
+            self.finish_auth(True)
+            return
+        pw = self.entry.get_text()
+        self.checking = True
+        self.unlock_btn.set_sensitive(False)
+        self.status_lbl.set_text("CHECKING...")
+
+        def work():
+            ok = verify_pam_password(self.user, pw)
+            GLib.idle_add(self.finish_auth, ok)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def finish_auth(self, ok: bool) -> bool:
+        self.checking = False
+        self.unlock_btn.set_sensitive(True)
+        if ok:
+            subprocess.run(["myos-sound", "unlocked"], check=False)
+            if not self.boot_mode:
+                seat = Gdk.Display.get_default().get_default_seat()
+                if seat:
+                    seat.ungrab()
+            Gtk.main_quit()
+        else:
+            subprocess.Popen(["myos-sound", "error"])
+            self.status_lbl.set_text("INVALID PASSWORD")
+            self.entry.set_text("")
+            self.entry.grab_focus()
+        return False
+
+
+if __name__ == "__main__":
+    boot = "--boot" in sys.argv[1:]
+    if not boot:
+        subprocess.Popen(["myos-sound", "locked"])
+    LockWindow(boot_mode=boot)
+    Gtk.main()

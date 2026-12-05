@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Interactive Rofi script mode for browsing folders & opening files without closing on navigation."""
+import os
+import subprocess
+import sys
+
+MAX_ENTRIES = 450
+
+
+def emit_ctrl(key: str, val: str) -> None:
+    sys.stdout.buffer.write(f"\x00{key}\x1f{val}\n".encode("utf-8", errors="replace"))
+
+
+def emit_row(label: str, info: str, icon: str) -> None:
+    sys.stdout.buffer.write(
+        f"{label}\x00info\x1f{info}\x1ficon\x1f{icon}\n".encode("utf-8", errors="replace")
+    )
+
+
+def guess_icon(name: str, is_dir: bool) -> str:
+    if is_dir:
+        return "folder"
+    low = name.lower()
+    if low.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp")):
+        return "image-x-generic"
+    if low.endswith((".mp4", ".mkv", ".webm", ".avi", ".mov")):
+        return "video-x-generic"
+    if low.endswith((".mp3", ".flac", ".wav", ".ogg", ".opus")):
+        return "audio-x-generic"
+    if low.endswith((".zip", ".tar", ".gz", ".xz", ".7z", ".deb")):
+        return "package-x-generic"
+    if low.endswith(".pdf"):
+        return "application-pdf"
+    if low.endswith((".appimage", ".sh", ".bin", ".run")):
+        return "application-x-executable"
+    return "text-x-generic"
+
+
+def is_direct_binary(path: str) -> bool:
+    low = path.lower()
+    if low.endswith(".appimage") and os.access(path, os.X_OK):
+        return True
+    if os.path.isfile(path) and os.access(path, os.X_OK):
+        try:
+            with open(path, "rb") as f:
+                if f.read(4) == b"\x7fELF":
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def launch_bg(cmd: list[str]) -> None:
+    subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def list_dir(cur: str) -> None:
+    cur = os.path.realpath(cur) if os.path.isdir(cur) else os.path.expanduser("~")
+    short = cur.replace(os.path.expanduser("~"), "~", 1)
+    if len(short) > 36:
+        short = "..." + short[-33:]
+    emit_ctrl("prompt", f"FILES: {short}")
+    emit_ctrl("data", cur)
+    if cur != "/":
+        emit_row("..  [PARENT FOLDER]", os.path.dirname(cur), "go-up")
+
+    dirs: list[str] = []
+    files: list[str] = []
+    try:
+        with os.scandir(cur) as it:
+            for ent in it:
+                if ent.name.startswith("."):
+                    continue
+                try:
+                    if ent.is_dir(follow_symlinks=True):
+                        dirs.append(ent.name)
+                    else:
+                        files.append(ent.name)
+                except OSError:
+                    continue
+    except OSError as exc:
+        emit_row(f"[UNREADABLE] {exc}", cur, "dialog-warning")
+        emit_row(f"[OPEN IN FILE MANAGER]  {short}", "__OPEN_FM__", "system-file-manager")
+        return
+
+    dirs.sort(key=str.lower)
+    files.sort(key=str.lower)
+    count = 0
+    for d in dirs:
+        if count >= MAX_ENTRIES:
+            break
+        emit_row(f"[DIR]  {d}/", os.path.join(cur, d), "folder")
+        count += 1
+    for fn in files:
+        if count >= MAX_ENTRIES:
+            break
+        emit_row(fn, os.path.join(cur, fn), guess_icon(fn, False))
+        count += 1
+    emit_row(f"[OPEN IN FILE MANAGER]  {short}", "__OPEN_FM__", "system-file-manager")
+
+
+def main() -> None:
+    retv = os.environ.get("ROFI_RETV", "0")
+    cur = os.environ.get("ROFI_DATA") or os.path.expanduser("~")
+    if not os.path.isdir(cur):
+        cur = os.path.expanduser("~")
+    info = os.environ.get("ROFI_INFO", "")
+    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+
+    if retv == "0":
+        list_dir(cur)
+        return
+
+    if retv == "2":
+        cand = os.path.expanduser(arg.strip()) if arg.strip() else ""
+        if cand and not os.path.isabs(cand):
+            cand = os.path.join(cur, cand)
+        if cand and os.path.isdir(cand):
+            list_dir(cand)
+            return
+        if cand and os.path.isfile(cand):
+            launch_bg([cand] if is_direct_binary(cand) else ["xdg-open", cand])
+            return
+        list_dir(cur)
+        return
+
+    target = info
+    if not target and arg:
+        if arg.startswith(".."):
+            target = os.path.dirname(cur)
+        elif arg.startswith("[DIR]  "):
+            target = os.path.join(cur, arg[7:].rstrip("/"))
+        elif arg.startswith("[OPEN IN FILE MANAGER]"):
+            target = "__OPEN_FM__"
+        else:
+            cand = os.path.join(cur, arg)
+            if os.path.exists(cand):
+                target = cand
+
+    if target == "__OPEN_FM__":
+        launch_bg(["pcmanfm", cur])
+        return
+    if target and os.path.isdir(target):
+        list_dir(target)
+        return
+    if target and os.path.exists(target):
+        launch_bg([target] if is_direct_binary(target) else ["xdg-open", target])
+        return
+
+    list_dir(cur)
+
+
+if __name__ == "__main__":
+    main()

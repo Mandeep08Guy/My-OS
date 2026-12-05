@@ -1,0 +1,95 @@
+# MyOSBrutal Openbox 3 theme — Neo-Brutalist Bauhaus Instrument UI
+
+border.width: 2
+padding.width: 8
+padding.height: 5
+window.handle.width: 4
+window.client.padding.width: 0
+window.client.padding.height: 0
+menu.overlap.x: 0
+menu.overlap.y: 0
+
+window.active.border.color: #121212
+window.inactive.border.color: #121212
+
+window.active.title.bg: flat solid
+window.active.title.bg.color: #121212
+window.inactive.title.bg: flat solid
+window.inactive.title.bg.color: #DFD9C8
+
+window.active.handle.bg: flat solid
+window.active.handle.bg.color: #E6A817
+window.inactive.handle.bg: flat solid
+window.inactive.handle.bg.color: #DFD9C8
+
+window.active.grip.bg: flat solid
+window.active.grip.bg.color: #DC3B26
+window.inactive.grip.bg: flat solid
+window.inactive.grip.bg.color: #121212
+
+window.active.label.bg: parentrelative
+window.active.label.text.color: #F6F2E8
+window.inactive.label.bg: parentrelative
+window.inactive.label.text.color: #5C584F
+window.label.text.justify: left
+
+window.active.button.unpressed.bg: parentrelative
+window.active.button.unpressed.image.color: #F6F2E8
+window.active.button.hover.bg: flat solid
+window.active.button.hover.bg.color: #1E50B5
+window.active.button.hover.image.color: #F6F2E8
+window.active.button.pressed.bg: flat solid
+window.active.button.pressed.bg.color: #EAE5D7
+window.active.button.pressed.image.color: #121212
+window.active.button.disabled.bg: parentrelative
+window.active.button.disabled.image.color: #5C584F
+
+window.active.button.max.hover.bg: flat solid
+window.active.button.max.hover.bg.color: #E6A817
+window.active.button.max.hover.image.color: #121212
+window.active.button.toggled.unpressed.bg: parentrelative
+window.active.button.toggled.unpressed.image.color: #F6F2E8
+window.active.button.toggled.hover.bg: flat solid
+window.active.button.toggled.hover.bg.color: #E6A817
+window.active.button.toggled.hover.image.color: #121212
+
+window.active.button.close.hover.bg: flat solid
+window.active.button.close.hover.bg.color: #DC3B26
+window.active.button.close.hover.image.color: #F6F2E8
+
+window.inactive.button.unpressed.bg: parentrelative
+window.inactive.button.unpressed.image.color: #5C584F
+window.inactive.button.hover.bg: flat solid
+window.inactive.button.hover.bg.color: #121212
+window.inactive.button.hover.image.color: #F6F2E8
+
+# Menus
+menu.border.width: 2
+menu.border.color: #121212
+menu.title.bg: flat solid
+menu.title.bg.color: #121212
+menu.title.text.color: #F6F2E8
+menu.title.text.justify: left
+menu.items.bg: flat solid
+menu.items.bg.color: #F6F2E8
+menu.items.text.color: #121212
+menu.items.disabled.text.color: #8A8478
+menu.items.active.bg: flat solid
+menu.items.active.bg.color: #E6A817
+menu.items.active.text.color: #121212
+menu.separator.color: #121212
+menu.separator.width: 2
+menu.separator.padding.width: 6
+menu.separator.padding.height: 4
+
+# OSD
+osd.border.width: 2
+osd.border.color: #121212
+osd.bg: flat solid
+osd.bg.color: #F6F2E8
+osd.label.bg: parentrelative
+osd.label.text.color: #121212
+osd.hilight.bg: flat solid
+osd.hilight.bg.color: #DC3B26
+osd.unhilight.bg: flat solid
+osd.unhilight.bg.color: #DFD9C8

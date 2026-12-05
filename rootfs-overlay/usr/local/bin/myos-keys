@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""My-OS Neo-Brutalist Shortcuts & System Reference HUD."""
+import json
+import os
+import sys
+
+sys.path.insert(0, "/usr/local/lib")
+try:
+    from myos_scale import s_px, scale_css
+except Exception:
+    s_px = lambda v, _=None: int(v)
+    scale_css = lambda s, _=None: s
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gtk
+
+HOME = os.path.expanduser("~")
+CFG_DIR = os.path.join(HOME, ".config", "myos")
+STYLES_JSON = "/usr/share/myos/styles.json"
+
+
+def load_style() -> dict:
+    styles = json.load(open(STYLES_JSON, encoding="utf-8"))
+    p = os.path.join(CFG_DIR, "style")
+    name = open(p, encoding="utf-8").read().strip() if os.path.exists(p) else "bauhaus-paper"
+    return styles.get(name, styles["bauhaus-paper"])
+
+
+ROWS = [
+    ("Super (tap)", "Apps / Command / Files / Windows Launcher"),
+    ("Super + Space | Super + W", "Universal Search | All Open Windows Switcher"),
+    ("Super + Enter / Ctrl+Alt+T", "Open Terminal"),
+    ("Super + B / Super + E", "Open Chromium / File Manager"),
+    ("Super + Left / Right", "Snap Window Half Left / Right"),
+    ("Super + Up / Down / M", "Maximize / Restore / Toggle Full"),
+    ("Super + 1 / 2 | Super+Shift+1/2", "Switch or Move Window Workspace"),
+    ("Super + C | Super + N", "Quick Control Panel | Notifications"),
+    ("Super + S | Super + K", "Settings | This Shortcuts Guide"),
+    ("Super + . | Super + V", "Emojis & Symbols | Clipboard History"),
+    ("Super + Shift + N / A", "Toggle Night Light / Airplane Mode"),
+    ("Print | Super+Shift+S", "Capture Bar | Region Screenshot"),
+    ("Super + L | Ctrl+Alt+Del", "Lock Screen | Power Menu"),
+]
+
+
+class KeysHud(Gtk.Window):
+    def __init__(self) -> None:
+        super().__init__(title="MY-OS // SHORTCUTS")
+        self.st = load_style()
+        self.set_resizable(False)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_default_size(s_px(520), -1)
+        self.connect("key-press-event", lambda _w, e: Gtk.main_quit() if e.keyval == Gdk.KEY_Escape else False)
+        self.connect("destroy", Gtk.main_quit)
+
+        st = self.st
+        css = f"""
+        * {{ border-radius: 0px; font-family: "JetBrains Mono", monospace; }}
+        window {{ background: {st["bg"]}; color: {st["ink"]}; }}
+        .frame {{ border: 2px solid {st["ink"]}; padding: 14px; background: {st["surface"]}; }}
+        .hdr {{ font-weight: 800; font-size: 12px; color: {st["ink"]}; border-bottom: 2px solid {st["ink"]}; padding-bottom: 6px; }}
+        .key {{ background: {st["accent"]}; color: #121212; border: 1px solid {st["ink"]}; padding: 3px 7px; font-weight: 800; font-size: 10px; }}
+        .desc {{ color: {st["ink"]}; font-size: 10.5px; font-weight: 600; }}
+        button {{ background: {st["primary"]}; color: #FFFFFF; border: 2px solid {st["ink"]}; padding: 5px 14px; font-weight: 800; font-size: 10px; }}
+        """
+        prov = Gtk.CssProvider()
+        prov.load_from_data(scale_css(css).encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        root.get_style_context().add_class("frame")
+        self.add(root)
+
+        hdr = Gtk.Label(label="MY-OS // KEYBOARD SHORTCUTS & SYSTEM CONTROLS", xalign=0)
+        hdr.get_style_context().add_class("hdr")
+        root.pack_start(hdr, False, False, 0)
+
+        grid = Gtk.Grid(column_spacing=12, row_spacing=5)
+        for i, (k, d) in enumerate(ROWS):
+            kl = Gtk.Label(label=k, xalign=0)
+            kl.get_style_context().add_class("key")
+            dl = Gtk.Label(label=d, xalign=0)
+            dl.get_style_context().add_class("desc")
+            grid.attach(kl, 0, i, 1, 1)
+            grid.attach(dl, 1, i, 1, 1)
+        root.pack_start(grid, True, True, 0)
+
+        cls = Gtk.Button(label="CLOSE (ESC)")
+        cls.connect("clicked", lambda *_: Gtk.main_quit())
+        root.pack_start(cls, False, False, 2)
+        self.show_all()
+
+
+if __name__ == "__main__":
+    KeysHud()
+    Gtk.main()

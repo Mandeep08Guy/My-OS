@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Notifications
+GenericName=Notification Center
+Comment=Notification history log and Do Not Disturb
+Exec=myos-notif
+Icon=preferences-desktop-notification
+Terminal=false
+Categories=System;Utility;
+Keywords=notifications;dnd;alerts;history;
+StartupNotify=true

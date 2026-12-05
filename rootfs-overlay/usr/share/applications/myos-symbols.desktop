@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Emojis & Clipboard
+Comment=Searchable Emoji, Symbols, and Clipboard History
+Exec=myos-symbols
+Icon=face-smile
+Terminal=false
+Categories=Utility;
+StartupNotify=false

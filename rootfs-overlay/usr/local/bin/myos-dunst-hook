@@ -1,0 +1,16 @@
+#!/bin/sh
+# Dunst notification sound hook: plays distinct chimes for normal vs critical/error alerts
+URG="${DUNST_URGENCY:-NORMAL}"
+APP="${DUNST_APP_NAME:-}"
+SUM="${DUNST_SUMMARY:-}"
+
+# Avoid stacking audio when dragging volume/brightness OSD bars rapidly
+if [ "$APP" = "MY-OS" ] && printf "%s" "$SUM" | grep -Eq '^(VOLUME|BRIGHTNESS)$'; then
+    exit 0
+fi
+
+case "$URG" in
+    CRITICAL) exec myos-sound error ;;
+    LOW) exit 0 ;;
+    *) exec myos-sound notif ;;
+esac

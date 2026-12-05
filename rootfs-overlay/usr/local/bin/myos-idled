@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""My-OS Power & Idle Timeout Manager + Night Light Scheduler."""
+import ctypes
+import datetime
+import json
+import os
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+CFG_DIR = os.path.join(HOME, ".config", "myos")
+POWER_JSON = os.path.join(CFG_DIR, "power.json")
+NL_JSON = os.path.join(CFG_DIR, "night_light.json")
+
+DEFAULT_POWER = {
+    "screen_off_min": 10,
+    "lock_after_min": 5,
+    "suspend_after_min": 0,
+}
+
+
+def load_power_cfg() -> dict:
+    if os.path.exists(POWER_JSON):
+        try:
+            d = json.load(open(POWER_JSON, "r", encoding="utf-8"))
+            merged = dict(DEFAULT_POWER)
+            merged.update({k: int(v) for k, v in d.items() if k in DEFAULT_POWER})
+            return merged
+        except Exception:
+            pass
+    return dict(DEFAULT_POWER)
+
+
+def save_power_cfg(cfg: dict) -> None:
+    os.makedirs(CFG_DIR, exist_ok=True)
+    with open(POWER_JSON, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(cfg, f, indent=2)
+
+
+def apply_xset(cfg: dict | None = None) -> None:
+    if cfg is None:
+        cfg = load_power_cfg()
+    dpms_sec = int(cfg["screen_off_min"]) * 60
+    lock_sec = int(cfg["lock_after_min"]) * 60
+    if dpms_sec > 0:
+        subprocess.run(["xset", "+dpms", "dpms", str(dpms_sec), str(dpms_sec), str(dpms_sec)], check=False)
+    else:
+        subprocess.run(["xset", "-dpms"], check=False)
+    if lock_sec > 0:
+        subprocess.run(["xset", "s", str(lock_sec), "0"], check=False)
+    else:
+        subprocess.run(["xset", "s", "off"], check=False)
+
+
+def _in_schedule_window(start_s: str, end_s: str) -> bool:
+    try:
+        sh, sm = (int(x) for x in start_s.split(":", 1))
+        eh, em = (int(x) for x in end_s.split(":", 1))
+        now = datetime.datetime.now()
+        cur = now.hour * 60 + now.minute
+        s_m = sh * 60 + sm
+        e_m = eh * 60 + em
+        if s_m == e_m:
+            return False
+        if s_m < e_m:
+            return s_m <= cur < e_m
+        return cur >= s_m or cur < e_m
+    except Exception:
+        return False
+
+
+class _XScreenSaverInfo(ctypes.Structure):
+    _fields_ = [
+        ("window", ctypes.c_ulong),
+        ("state", ctypes.c_int),
+        ("kind", ctypes.c_int),
+        ("til_or_since", ctypes.c_ulong),
+        ("idle", ctypes.c_ulong),
+        ("event_mask", ctypes.c_ulong),
+    ]
+
+
+_X11_HANDLES = None
+
+
+def _get_x11_libs():
+    global _X11_HANDLES
+    if _X11_HANDLES is False:
+        return None
+    if _X11_HANDLES is not None:
+        return _X11_HANDLES
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+        xss = ctypes.CDLL("libXss.so.1")
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XFree.argtypes = [ctypes.c_void_p]
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        xss.XScreenSaverAllocInfo.restype = ctypes.POINTER(_XScreenSaverInfo)
+        xss.XScreenSaverQueryInfo.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XScreenSaverInfo)]
+        _X11_HANDLES = (x11, xss)
+        return _X11_HANDLES
+    except Exception:
+        _X11_HANDLES = False
+        return None
+
+
+def x11_idle_seconds() -> int:
+    libs = _get_x11_libs()
+    if not libs:
+        return 0
+    x11, xss = libs
+    try:
+        disp = x11.XOpenDisplay(None)
+        if not disp:
+            return 0
+        try:
+            root = x11.XDefaultRootWindow(disp)
+            info = xss.XScreenSaverAllocInfo()
+            xss.XScreenSaverQueryInfo(disp, root, info)
+            ms = info.contents.idle
+            x11.XFree(info)
+            return int(ms // 1000)
+        finally:
+            x11.XCloseDisplay(disp)
+    except Exception:
+        return 0
+
+
+def run_daemon() -> None:
+    apply_xset()
+    suspended_at_idle = False
+    last_in_nl_win: bool | None = None
+    while True:
+        if os.path.exists(NL_JSON):
+            try:
+                nl = json.load(open(NL_JSON, "r", encoding="utf-8"))
+                if nl.get("schedule"):
+                    in_win = _in_schedule_window(nl.get("start", "21:00"), nl.get("end", "06:30"))
+                    if last_in_nl_win is None or in_win != last_in_nl_win:
+                        last_in_nl_win = in_win
+                        subprocess.run(["myos-osd", "night", "on" if in_win else "off", "--quiet"], check=False)
+                else:
+                    last_in_nl_win = None
+            except Exception:
+                pass
+
+        time.sleep(15)
+        cfg = load_power_cfg()
+        susp_min = int(cfg.get("suspend_after_min", 0))
+        if susp_min <= 0:
+            suspended_at_idle = False
+            continue
+        idle = x11_idle_seconds()
+        if idle >= susp_min * 60:
+            if not suspended_at_idle:
+                suspended_at_idle = True
+                subprocess.Popen(["myos-lock"], start_new_session=True)
+                time.sleep(0.5)
+                subprocess.run(["systemctl", "suspend"], check=False)
+        else:
+            suspended_at_idle = False
+
+
+if __name__ == "__main__":
+    if "--apply" in sys.argv[1:]:
+        apply_xset()
+    else:
+        run_daemon()

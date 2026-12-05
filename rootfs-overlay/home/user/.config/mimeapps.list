@@ -1,0 +1,9 @@
+[Default Applications]
+application/vnd.debian.binary-package=myos-debinstall.desktop
+application/x-deb=myos-debinstall.desktop
+application/x-debian-package=myos-debinstall.desktop
+x-scheme-handler/http=myos-chromium.desktop
+x-scheme-handler/https=myos-chromium.desktop
+text/html=myos-chromium.desktop
+text/plain=mousepad.desktop
+inode/directory=myos-files.desktop

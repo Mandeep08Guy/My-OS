@@ -1,0 +1,20 @@
+#!/bin/sh
+STARTPAGE="$HOME/.config/myos/startpage.html"
+[ -f "$STARTPAGE" ] || STARTPAGE="/usr/share/myos/startpage/index.html"
+mkdir -p "$HOME/.config/chromium/Default"
+
+FLAGS="--no-first-run --no-default-browser-check --enable-features=OverlayScrollbar"
+if [ ! -e /dev/dri/renderD128 ]; then
+    FLAGS="$FLAGS --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader"
+fi
+
+SCALE=$(python3 -c 'import sys; sys.path.insert(0,"/usr/local/lib"); import myos_scale; print(myos_scale.get_scale())' 2>/dev/null || echo "1.0")
+if [ "$SCALE" != "1.0" ] && [ "$SCALE" != "1" ]; then
+    FLAGS="$FLAGS --force-device-scale-factor=$SCALE"
+fi
+
+if [ "$#" -gt 0 ]; then
+    exec chromium $FLAGS "$@"
+else
+    exec chromium $FLAGS "file://$STARTPAGE"
+fi

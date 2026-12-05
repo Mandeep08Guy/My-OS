@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""My-OS Universal Search — Instant Neo-Brutalist search across Apps, Files, Settings, Math & Web."""
+import ast
+import glob
+import json
+import operator
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import urllib.parse
+
+sys.path.insert(0, "/usr/local/lib")
+try:
+    from myos_scale import apply_window_scale, scale_css
+except Exception:
+    scale_css = lambda s, _=None: s
+    apply_window_scale = lambda w, ww, hh, _=None: w.set_default_size(ww, hh)
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gtk
+
+HOME = os.path.expanduser("~")
+CFG_DIR = os.path.join(HOME, ".config", "myos")
+PID_FILE = f"/tmp/myos-search-{os.getuid()}.pid"
+STYLES_JSON = "/usr/share/myos/styles.json"
+
+OPS = {
+    ast.Add: operator.add, ast.Sub: operator.sub,
+    ast.Mult: operator.mul, ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod,
+    ast.Pow: operator.pow, ast.USub: operator.neg, ast.UAdd: operator.pos,
+}
+
+
+def safe_calc(expr: str) -> str | None:
+    s = expr.lstrip("=").strip()
+    if not s or not any(ch in s for ch in "+-*/%"):
+        return None
+    if not all(ch in "0123456789.+-*/()% " for ch in s):
+        return None
+    try:
+        node = ast.parse(s, mode="eval").body
+        def ev(n):
+            if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
+                return n.value
+            if isinstance(n, ast.BinOp) and type(n.op) in OPS:
+                return OPS[type(n.op)](ev(n.left), ev(n.right))
+            if isinstance(n, ast.UnaryOp) and type(n.op) in OPS:
+                return OPS[type(n.op)](ev(n.operand))
+            raise ValueError("unsupported")
+        val = ev(node)
+        if isinstance(val, float) and val.is_integer():
+            return str(int(val))
+        return f"{val:.6g}" if isinstance(val, float) else str(val)
+    except Exception:
+        return None
+
+
+def load_active_style() -> dict:
+    with open(STYLES_JSON, "r", encoding="utf-8") as f:
+        styles = json.load(f)
+    p = os.path.join(CFG_DIR, "style")
+    name = open(p, encoding="utf-8").read().strip() if os.path.exists(p) else "bauhaus-paper"
+    return styles.get(name, styles["bauhaus-paper"])
+
+
+def index_apps() -> list[dict]:
+    items = []
+    dirs = [os.path.join(HOME, ".local", "share", "applications"), "/usr/share/applications"]
+    seen = set()
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        for p in sorted(glob.glob(os.path.join(d, "*.desktop"))):
+            bn = os.path.basename(p)
+            if bn in seen:
+                continue
+            seen.add(bn)
+            name = exec_cmd = kw = ""
+            nodisp = False
+            in_main = False
+            is_term = False
+            try:
+                for line in open(p, encoding="utf-8", errors="ignore"):
+                    s = line.strip()
+                    if s.startswith("["):
+                        in_main = s == "[Desktop Entry]"
+                        continue
+                    if not in_main:
+                        continue
+                    if s == "NoDisplay=true" or s == "Hidden=true":
+                        nodisp = True
+                    elif s == "Terminal=true":
+                        is_term = True
+                    elif s.startswith("Name=") and not name:
+                        name = s.split("=", 1)[1]
+                    elif s.startswith("Exec=") and not exec_cmd:
+                        exec_cmd = s.split("=", 1)[1]
+                    elif s.startswith("Keywords="):
+                        kw = s.split("=", 1)[1]
+            except OSError:
+                continue
+            if nodisp or not name or not exec_cmd:
+                continue
+            try:
+                toks = [tok for tok in shlex.split(exec_cmd) if not tok.startswith("%")]
+            except Exception:
+                toks = [tok for tok in exec_cmd.split() if not tok.startswith("%")]
+            if toks:
+                clean_cmd = " ".join(toks)
+                cmd_list = (["myos-terminal", "-e"] + toks) if is_term else toks
+                items.append({
+                    "kind": "APP",
+                    "title": name,
+                    "sub": clean_cmd,
+                    "keys": f"{name} {kw} {clean_cmd}".lower(),
+                    "cmd": cmd_list,
+                })
+    return items
+
+
+def index_actions() -> list[dict]:
+    acts = [
+        ("Settings: Themes & Display", "myos-settings", ["myos-settings"]),
+        ("Settings: Apps & Defaults", "myos-settings --tab apps", ["myos-settings", "apps"]),
+        ("Settings: Users, Time & Power", "myos-settings --tab system", ["myos-settings", "system"]),
+        ("Settings: Privacy & Access", "myos-settings --tab privacy", ["myos-settings", "privacy"]),
+        ("Notifications & DND", "myos-notif", ["myos-notif"]),
+        ("Quick Control (Wi-Fi / BT / Audio)", "myos-quickpanel", ["myos-quickpanel"]),
+        ("Clipboard History", "myos-symbols clip", ["myos-symbols", "clip"]),
+        ("Emojis & Symbols", "myos-symbols", ["myos-symbols"]),
+        ("Screenshot / Screen Record", "myos-capture", ["myos-capture"]),
+        ("Task Manager (Resources)", "myos-tasks", ["myos-tasks"]),
+        ("Toggle Do Not Disturb (DND)", "dunstctl set-paused toggle", ["dunstctl", "set-paused", "toggle"]),
+        ("Trash & Restore", "myos-trash", ["myos-trash"]),
+        ("Add Executable / ./app to Apps", "myos-app-add", ["myos-app-add"]),
+        ("Switch Workspace 1 / 2", "myos-ws toggle", ["myos-ws", "toggle"]),
+        ("Lock Screen", "myos-lock", ["myos-lock"]),
+        ("Install .deb Package", "myos-debinstall", ["myos-debinstall"]),
+    ]
+    if os.path.isfile("/run/live/medium/live/filesystem.squashfs"):
+        acts.append(("Install My-OS to Storage", "myos-install", ["myos-install"]))
+    return [{"kind": "CMD", "title": t, "sub": s, "keys": f"{t} {s}".lower(), "cmd": c} for t, s, c in acts]
+
+
+def index_files(limit: int = 250) -> list[dict]:
+    out = []
+    roots = [os.path.join(HOME, sub) for sub in ("Downloads", "Pictures", "Documents", "Videos", "Desktop") if os.path.isdir(os.path.join(HOME, sub))]
+    roots.append(HOME)
+    seen = set()
+    for base in roots:
+        base_depth = base.rstrip(os.sep).count(os.sep)
+        for dp, dns, fns in os.walk(base):
+            dns[:] = [d for d in dns if not d.startswith(".")]
+            if dp.count(os.sep) - base_depth >= 3:
+                dns[:] = []
+            for fn in sorted(fns):
+                if fn.startswith("."):
+                    continue
+                fp = os.path.join(dp, fn)
+                if fp in seen:
+                    continue
+                seen.add(fp)
+                rel = os.path.relpath(fp, HOME)
+                out.append({"kind": "FILE", "title": fn, "sub": f"~/{rel}", "keys": rel.lower(), "cmd": ["xdg-open", fp]})
+                if len(out) >= limit:
+                    return out
+    return out
+
+
+class UniversalSearch(Gtk.Window):
+    def __init__(self) -> None:
+        super().__init__(title="MY-OS // SEARCH")
+        self.st = load_active_style()
+        self.set_wmclass("myos-search", "myos-search")
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_keep_above(True)
+        self.set_skip_taskbar_hint(True)
+        self.set_position(Gtk.WindowPosition.CENTER_ALWAYS)
+        apply_window_scale(self, 620, 430)
+
+        self.apps = index_apps()
+        self.actions = index_actions()
+        self.files = index_files()
+        self.entries = self.apps + self.actions + self.files
+        self.results: list[dict] = []
+        self.selected = 0
+
+        self.apply_css()
+        self.connect("key-press-event", self.on_key)
+        self.connect("destroy", self.on_destroy)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        root.get_style_context().add_class("frame")
+        self.add(root)
+
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        top.get_style_context().add_class("topbar")
+        lbl = Gtk.Label(label="MY-OS // SEARCH", xalign=0)
+        lbl.get_style_context().add_class("brand")
+        top.pack_start(lbl, True, True, 0)
+        root.pack_start(top, False, False, 0)
+
+        self.q_ent = Gtk.Entry()
+        self.q_ent.set_placeholder_text("Search everything...")
+        self.q_ent.connect("changed", lambda *_: self.update_results())
+        self.q_ent.connect("activate", lambda *_: self.activate_selected())
+        box_in = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box_in.get_style_context().add_class("body")
+        box_in.pack_start(self.q_ent, False, False, 0)
+
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc.set_vexpand(True)
+        self.res_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        sc.add(self.res_box)
+        box_in.pack_start(sc, True, True, 0)
+        root.pack_start(box_in, True, True, 0)
+
+        self.update_results()
+        self.show_all()
+        self.present_with_time(Gdk.CURRENT_TIME)
+        self.q_ent.grab_focus()
+
+    def apply_css(self) -> None:
+        st = self.st
+        css = f"""
+        * {{ border-radius: 0px; font-family: "JetBrains Mono", "Inter", monospace; }}
+        window {{ background: {st["surface"]}; color: {st["ink"]}; }}
+        .frame {{ border: 3px solid {st["ink"]}; background: {st["surface"]}; }}
+        .topbar {{ background: {st["ink"]}; color: {st["surface"]}; padding: 8px 14px; }}
+        .brand {{ color: {st["surface"]}; font-weight: 800; font-size: 12px; }}
+        .hint {{ color: {st["accent"]}; font-weight: 700; font-size: 10px; }}
+        .body {{ padding: 12px; background: {st["surface"]}; }}
+        entry {{ background: {st["bg"]}; color: {st["ink"]}; border: 2px solid {st["ink"]}; padding: 8px 10px; font-size: 13px; font-weight: 700; }}
+        button {{ background: {st["bg"]}; color: {st["ink"]}; border: 1px solid {st["stone"]}; padding: 7px 10px; font-size: 11px; font-weight: 700; }}
+        button:hover, .row-sel {{ background: {st["accent"]}; color: #121212; border: 2px solid {st["ink"]}; }}
+        """
+        prov = Gtk.CssProvider()
+        prov.load_from_data(scale_css(css).encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def update_results(self) -> None:
+        q = self.q_ent.get_text().strip()
+        ql = q.lower()
+        res: list[dict] = []
+        calc_v = safe_calc(q) if q else None
+        if calc_v is not None:
+            res.append({"kind": "CALC", "title": f"= {calc_v}", "sub": "Press Enter to copy result", "copy": calc_v, "cmd": []})
+        if not ql:
+            res.extend(self.apps[:18])
+            res.extend(self.actions[:6])
+        else:
+            tokens = ql.split()
+            for it in self.entries:
+                if all(t in it["keys"] for t in tokens):
+                    res.append(it)
+                    if len(res) >= 16:
+                        break
+            res.append({
+                "kind": "WEB",
+                "title": f"Search Web: {q}",
+                "sub": "Open in Chromium",
+                "cmd": ["myos-browser", f"https://duckduckgo.com/?q={urllib.parse.quote_plus(q)}"],
+            })
+        self.results = res
+        self.selected = 0
+        self.render_rows()
+
+    def render_rows(self) -> None:
+        for ch in self.res_box.get_children():
+            self.res_box.remove(ch)
+        for idx, it in enumerate(self.results):
+            b = Gtk.Button(label=f"[{it['kind']:4s}]  {it['title']}   —   {it['sub']}")
+            b.get_child().set_xalign(0.0)
+            if idx == self.selected:
+                b.get_style_context().add_class("row-sel")
+            b.connect("clicked", lambda _b, i=idx: self.activate_index(i))
+            self.res_box.pack_start(b, False, False, 0)
+        self.res_box.show_all()
+
+    def activate_selected(self) -> None:
+        self.activate_index(self.selected)
+
+    def activate_index(self, idx: int) -> None:
+        if not (0 <= idx < len(self.results)):
+            return
+        it = self.results[idx]
+        if "copy" in it:
+            subprocess.run(["xclip", "-selection", "clipboard", "-i"], input=it["copy"].encode("utf-8"), check=False)
+            subprocess.run(["notify-send", "-a", "MY-OS", "CALCULATOR", f"Copied: {it['copy']}"], check=False)
+        elif it.get("cmd"):
+            subprocess.Popen(it["cmd"], start_new_session=True)
+        Gtk.main_quit()
+
+    def on_key(self, _w, ev) -> bool:
+        if ev.keyval == Gdk.KEY_Escape:
+            Gtk.main_quit()
+            return True
+        if ev.keyval == Gdk.KEY_Down and self.results:
+            self.selected = (self.selected + 1) % len(self.results)
+            self.render_rows()
+            return True
+        if ev.keyval == Gdk.KEY_Up and self.results:
+            self.selected = (self.selected - 1) % len(self.results)
+            self.render_rows()
+            return True
+        return False
+
+    def on_destroy(self, *_) -> None:
+        try:
+            if os.path.exists(PID_FILE):
+                os.remove(PID_FILE)
+        except OSError:
+            pass
+        Gtk.main_quit()
+
+
+if __name__ == "__main__":
+    if os.path.exists(PID_FILE):
+        try:
+            old = int(open(PID_FILE, encoding="utf-8").read().strip())
+            os.kill(old, signal.SIGTERM)
+            raise SystemExit(0)
+        except Exception:
+            pass
+    with open(PID_FILE, "w", encoding="utf-8") as f:
+        f.write(str(os.getpid()))
+    UniversalSearch()
+    Gtk.main()

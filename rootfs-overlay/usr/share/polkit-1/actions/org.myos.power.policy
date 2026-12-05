@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>My-OS</vendor>
+  <action id="org.myos.power.profile">
+    <description>Switch system power mode</description>
+    <message>Switch power profile without interrupting session</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/bin/myos-powerprofile</annotate>
+  </action>
+  <action id="org.myos.switchuser">
+    <description>Switch active desktop login user</description>
+    <message>Switch tty1 target user cleanly</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/bin/myos-switch-user</annotate>
+  </action>
+</policyconfig>

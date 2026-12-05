@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""My-OS Neo-Brutalist Trash & Restore Manager (FreeDesktop XDG Trash spec)."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import urllib.parse
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gtk
+
+sys.path.insert(0, "/usr/local/lib")
+try:
+    from myos_scale import apply_window_scale, scale_css
+except Exception:
+    scale_css = lambda s, _=None: s
+    apply_window_scale = lambda w, ww, hh, _=None: w.set_default_size(ww, hh)
+
+HOME = os.path.expanduser("~")
+CFG_DIR = os.path.join(HOME, ".config", "myos")
+STYLES_JSON = "/usr/share/myos/styles.json"
+TRASH_DIR = os.path.join(HOME, ".local", "share", "Trash")
+FILES_DIR = os.path.join(TRASH_DIR, "files")
+INFO_DIR = os.path.join(TRASH_DIR, "info")
+
+
+def load_style() -> dict:
+    styles = json.load(open(STYLES_JSON, "r", encoding="utf-8"))
+    p = os.path.join(CFG_DIR, "style")
+    name = open(p, encoding="utf-8").read().strip() if os.path.exists(p) else "bauhaus-paper"
+    return styles.get(name, styles["bauhaus-paper"])
+
+
+def fmt_bytes(n: int) -> str:
+    val = float(max(0, n))
+    for u in ("B", "KB", "MB", "GB"):
+        if val < 1024.0 or u == "GB":
+            return f"{int(val)} {u}" if u in ("B", "KB") else f"{val:.1f} {u}"
+        val /= 1024.0
+    return f"{n} B"
+
+
+def _path_size(p: str) -> int:
+    if os.path.isfile(p) or os.path.islink(p):
+        try:
+            return os.lstat(p).st_size
+        except OSError:
+            return 0
+    total = 0
+    for dp, _dns, fns in os.walk(p):
+        for fn in fns:
+            try:
+                total += os.lstat(os.path.join(dp, fn)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def list_trash() -> list[dict]:
+    items = []
+    if not os.path.isdir(FILES_DIR):
+        return items
+    for name in sorted(os.listdir(FILES_DIR), key=str.lower):
+        fpath = os.path.join(FILES_DIR, name)
+        ipath = os.path.join(INFO_DIR, f"{name}.trashinfo")
+        orig = os.path.join(HOME, name)
+        del_date = ""
+        if os.path.isfile(ipath):
+            try:
+                for line in open(ipath, "r", encoding="utf-8", errors="ignore"):
+                    s = line.strip()
+                    if s.startswith("Path="):
+                        raw_p = urllib.parse.unquote(s.split("=", 1)[1])
+                        orig = raw_p if os.path.isabs(raw_p) else os.path.join(HOME, raw_p)
+                    elif s.startswith("DeletionDate="):
+                        del_date = s.split("=", 1)[1].replace("T", " ")
+            except OSError:
+                pass
+        items.append({
+            "name": name,
+            "fpath": fpath,
+            "ipath": ipath,
+            "orig": orig,
+            "date": del_date,
+            "size": _path_size(fpath),
+            "is_dir": os.path.isdir(fpath),
+        })
+    return items
+
+
+def restore_item(it: dict) -> str:
+    dst = it["orig"]
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.lexists(dst):
+        base, ext = os.path.splitext(dst)
+        i = 1
+        while os.path.lexists(f"{base} (restored {i}){ext}"):
+            i += 1
+        dst = f"{base} (restored {i}){ext}"
+    shutil.move(it["fpath"], dst)
+    if os.path.isfile(it["ipath"]):
+        os.remove(it["ipath"])
+    return dst
+
+
+def delete_item(it: dict) -> None:
+    if os.path.isdir(it["fpath"]) and not os.path.islink(it["fpath"]):
+        shutil.rmtree(it["fpath"], ignore_errors=True)
+    elif os.path.lexists(it["fpath"]):
+        os.remove(it["fpath"])
+    if os.path.isfile(it["ipath"]):
+        os.remove(it["ipath"])
+
+
+class TrashWindow(Gtk.Window):
+    def __init__(self) -> None:
+        super().__init__(title="MY-OS // TRASH & RESTORE")
+        self.set_wmclass("myos-trash", "myos-trash")
+        apply_window_scale(self, 620, 440)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.st = load_style()
+        self.connect("destroy", Gtk.main_quit)
+        self.connect("key-press-event", lambda _w, e: Gtk.main_quit() if e.keyval == Gdk.KEY_Escape else False)
+
+        self.apply_css()
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        root.get_style_context().add_class("frame")
+        self.add(root)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr.get_style_context().add_class("topbar")
+        lbl = Gtk.Label(label="MY-OS // TRASH & RESTORE", xalign=0)
+        lbl.get_style_context().add_class("brand")
+        hdr.pack_start(lbl, True, True, 0)
+        root.pack_start(hdr, False, False, 0)
+
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        bar.get_style_context().add_class("ctrl-bar")
+        self.status_lbl = Gtk.Label(label="READY", xalign=0)
+        self.status_lbl.get_style_context().add_class("muted")
+        rf_b = Gtk.Button(label="REFRESH")
+        rf_b.connect("clicked", lambda *_: self.refresh())
+        rst_all = Gtk.Button(label="RESTORE ALL")
+        rst_all.get_style_context().add_class("btn-active")
+        rst_all.connect("clicked", self.on_restore_all)
+        emp_b = Gtk.Button(label="EMPTY TRASH")
+        emp_b.get_style_context().add_class("btn-danger")
+        emp_b.connect("clicked", self.on_empty_trash)
+        bar.pack_start(self.status_lbl, True, True, 0)
+        bar.pack_end(emp_b, False, False, 0)
+        bar.pack_end(rst_all, False, False, 0)
+        bar.pack_end(rf_b, False, False, 0)
+        root.pack_start(bar, False, False, 0)
+
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc.set_vexpand(True)
+        self.list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.list_box.get_style_context().add_class("body")
+        sc.add(self.list_box)
+        root.pack_start(sc, True, True, 0)
+
+        self.show_all()
+        self.refresh()
+
+    def apply_css(self) -> None:
+        st = self.st
+        css = f"""
+        * {{ border-radius: 0px; font-family: "JetBrains Mono", "Inter", monospace; }}
+        window {{ background: {st["bg"]}; color: {st["ink"]}; }}
+        .frame {{ border: 2px solid {st["ink"]}; background: {st["bg"]}; }}
+        .topbar {{ background: {st["ink"]}; padding: 8px 12px; }}
+        .brand {{ color: {st["surface"]}; font-weight: 800; font-size: 12px; }}
+        .ctrl-bar {{ background: {st["stone"]}; border-bottom: 2px solid {st["ink"]}; padding: 8px 10px; }}
+        .body {{ padding: 10px; background: {st["bg"]}; }}
+        .card {{ background: {st["surface"]}; border: 2px solid {st["ink"]}; padding: 8px 10px; }}
+        .title-lbl {{ font-weight: 800; font-size: 11px; color: {st["ink"]}; }}
+        .muted {{ font-size: 10px; color: {st["muted"]}; }}
+        button {{ background: {st["surface"]}; color: {st["ink"]}; border: 2px solid {st["ink"]}; padding: 4px 10px; font-size: 10px; font-weight: 700; }}
+        button:hover {{ background: {st["accent"]}; color: #121212; }}
+        .btn-active {{ background: {st["accent"]}; color: #121212; }}
+        .btn-danger {{ background: {st["primary"]}; color: #FFFFFF; }}
+        """
+        prov = Gtk.CssProvider()
+        prov.load_from_data(scale_css(css).encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def refresh(self) -> None:
+        for ch in self.list_box.get_children():
+            self.list_box.remove(ch)
+        items = list_trash()
+        self.status_lbl.set_text(f"{len(items)} ITEM(S) IN TRASH" if items else "TRASH IS EMPTY")
+        if not items:
+            lbl = Gtk.Label(label="NO FILES OR FOLDERS IN TRASH", xalign=0)
+            lbl.get_style_context().add_class("muted")
+            self.list_box.pack_start(lbl, False, False, 10)
+            self.list_box.show_all()
+            return
+        for it in items:
+            card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            card.get_style_context().add_class("card")
+            info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            tag = "[DIR]" if it["is_dir"] else fmt_bytes(it["size"])
+            t1 = Gtk.Label(label=f"{it['name']}   [{tag}]", xalign=0)
+            t1.get_style_context().add_class("title-lbl")
+            t2 = Gtk.Label(label=f"FROM: {it['orig']}   {it['date']}", xalign=0)
+            t2.get_style_context().add_class("muted")
+            info.pack_start(t1, False, False, 0)
+            info.pack_start(t2, False, False, 0)
+            card.pack_start(info, True, True, 0)
+
+            rb = Gtk.Button(label="RESTORE")
+            rb.get_style_context().add_class("btn-active")
+            rb.connect("clicked", lambda _b, item=it: self.on_restore(item))
+            db = Gtk.Button(label="DELETE")
+            db.get_style_context().add_class("btn-danger")
+            db.connect("clicked", lambda _b, item=it: self.on_delete(item))
+            card.pack_end(db, False, False, 0)
+            card.pack_end(rb, False, False, 0)
+            self.list_box.pack_start(card, False, False, 0)
+        self.list_box.show_all()
+
+    def on_restore(self, it: dict) -> None:
+        try:
+            dst = restore_item(it)
+            subprocess.Popen(["myos-sound", "toggle"])
+            self.status_lbl.set_text(f"RESTORED -> {dst}")
+        except Exception as exc:
+            self.status_lbl.set_text(f"RESTORE ERR: {str(exc)[:45]}")
+        self.refresh()
+
+    def on_restore_all(self, *_) -> None:
+        items = list_trash()
+        if not items:
+            return
+        cnt = 0
+        for it in items:
+            try:
+                restore_item(it)
+                cnt += 1
+            except Exception:
+                pass
+        subprocess.Popen(["myos-sound", "toggle"])
+        self.refresh()
+        self.status_lbl.set_text(f"RESTORED {cnt} ITEM(S) TO ORIGINAL FOLDERS")
+
+    def on_delete(self, it: dict) -> None:
+        delete_item(it)
+        self.refresh()
+        self.status_lbl.set_text(f"DELETED FOREVER: {it['name']}")
+
+    def on_empty_trash(self, *_) -> None:
+        items = list_trash()
+        if not items:
+            return
+        subprocess.Popen(["myos-sound", "interrupt"])
+        dlg = Gtk.MessageDialog(
+            transient_for=self, modal=True,
+            message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.YES_NO,
+            text=f"PERMANENTLY DELETE ALL {len(items)} TRASHED ITEM(S)?",
+        )
+        resp = dlg.run()
+        dlg.destroy()
+        if resp == Gtk.ResponseType.YES:
+            for it in items:
+                delete_item(it)
+            self.refresh()
+            self.status_lbl.set_text("TRASH EMPTIED")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--list":
+        print(json.dumps(list_trash(), indent=2))
+    else:
+        TrashWindow()
+        Gtk.main()

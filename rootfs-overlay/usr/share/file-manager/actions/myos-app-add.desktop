@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Action
+Name=Add Executable to Apps Menu
+Tooltip=Register executable / AppImage in My-OS Applications
+Icon=application-x-executable
+Profiles=on_file;
+
+[X-Action-Profile on_file]
+Name=Add to My-OS App List
+MimeTypes=application/x-executable;application/x-sharedlib;application/x-shellscript;application/vnd.appimage;application/octet-stream;text/x-shellscript;
+SelectionCount==1
+Exec=myos-app-add %f

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=DEB Installer
+Comment=Install Debian .deb Packages
+Exec=myos-debinstall %f
+Icon=system-software-install
+Terminal=false
+NoDisplay=true
+MimeType=application/vnd.debian.binary-package;application/x-deb;application/x-debian-package;
+Categories=System;PackageManager;

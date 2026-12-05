@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Editor
+Exec=mousepad %F
+Icon=/usr/share/myos/icons/editor.svg
+Terminal=false
+Type=Application
+Categories=Utility;TextEditor;
+StartupNotify=true

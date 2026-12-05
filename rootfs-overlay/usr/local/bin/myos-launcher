@@ -1,0 +1,10 @@
+#!/bin/sh
+# Super / Launcher opens Neo-Brutalist Rofi with Apps (drun), Commands (run), Files & System Search baked together
+exec rofi \
+    -show combi \
+    -modes "combi,drun,run,files:/usr/local/bin/myos-rofi-files,find:/usr/local/bin/myos-rofi-find,window" \
+    -combi-modes "drun,run,find" \
+    -combi-display-format "{mode}  {text}" \
+    -show-icons \
+    -no-click-to-exit \
+    -theme "$HOME/.config/rofi/myos.rasi" "$@"

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Task Manager
+Comment=System Resource Monitor
+Exec=myos-tasks
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;
+StartupNotify=false

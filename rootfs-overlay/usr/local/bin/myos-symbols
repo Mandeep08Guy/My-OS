@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""My-OS Fast Paginated & Searchable Emojis, Symbols & Clipboard Picker."""
+import json
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, "/usr/local/lib")
+try:
+    from myos_scale import apply_window_scale, scale_css
+except Exception:
+    scale_css = lambda s, _=None: s
+    apply_window_scale = lambda w, ww, hh, _=None: w.set_default_size(ww, hh)
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gtk
+
+HOME = os.path.expanduser("~")
+CFG_DIR = os.path.join(HOME, ".config", "myos")
+STYLES_JSON = "/usr/share/myos/styles.json"
+EMOJI_JSON = "/usr/share/myos/emoji_data.json"
+CLIP_FILE = f"/tmp/myos-clip-{os.getuid()}.json"
+RECENT_FILE = f"/tmp/myos-emoji-recents-{os.getuid()}.json"
+PER_PAGE = 48
+
+CAT_ORDER = [
+    ("CLIPBOARD", "CLIP"),
+    ("RECENTS", "REC"),
+    ("SYMBOLS", "SYM"),
+    ("SMILEYS", "FACE"),
+    ("PEOPLE", "BODY"),
+    ("ANIMALS", "PET"),
+    ("FOOD", "FOOD"),
+    ("TRAVEL", "MAP"),
+    ("ACTIVITIES", "ACT"),
+    ("OBJECTS", "OBJ"),
+    ("EMOJI SYM", "SIG"),
+    ("FLAGS", "FLAG"),
+]
+
+
+def load_style() -> dict:
+    with open(STYLES_JSON, "r", encoding="utf-8") as f:
+        styles = json.load(f)
+    p = os.path.join(CFG_DIR, "style")
+    name = open(p, encoding="utf-8").read().strip() if os.path.exists(p) else "bauhaus-paper"
+    return styles.get(name, styles["bauhaus-paper"])
+
+
+def load_json(path: str, default):
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return default
+
+
+def copy_text(txt: str, label: str = "") -> None:
+    subprocess.run(["xclip", "-selection", "clipboard"], input=txt.encode("utf-8"), check=False)
+    subprocess.run(
+        ["notify-send", "-a", "MY-OS", "-u", "low", "-h", "string:x-dunst-stack-tag:clip", "COPIED", label or txt[:24]],
+        check=False,
+    )
+
+
+def save_recent(ch: str, name: str) -> None:
+    rec = [r for r in load_json(RECENT_FILE, []) if r[0] != ch]
+    rec.insert(0, [ch, name])
+    with open(RECENT_FILE, "w", encoding="utf-8") as f:
+        json.dump(rec[:48], f, ensure_ascii=False)
+
+
+class SymbolsPicker(Gtk.Window):
+    def __init__(self, start_tab: str = "SMILEYS") -> None:
+        super().__init__(title="MY-OS // EMOJIS & CLIP")
+        self.st = load_style()
+        self.emoji_db = load_json(EMOJI_JSON, {"SYMBOLS": [["✓", "check"], ["→", "arrow"]]})
+        self.cur_tab = "CLIPBOARD" if start_tab == "clip" else ("SYMBOLS" if start_tab == "sym" else "SMILEYS")
+        self.page = 0
+        self.first_result: tuple[str, str] | None = None
+
+        apply_window_scale(self, 480, 430)
+        self.set_resizable(False)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_keep_above(True)
+        self.apply_css()
+        self.connect("key-press-event", lambda _w, ev: Gtk.main_quit() if ev.keyval == Gdk.KEY_Escape else False)
+        self.connect("destroy", Gtk.main_quit)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        root.get_style_context().add_class("app-root")
+        self.add(root)
+
+        self.search_entry = Gtk.Entry()
+        self.search_entry.set_placeholder_text("SEARCH EMOJIS & SYMBOLS (e.g. fire, heart, arrow)...")
+        self.search_entry.connect("changed", self.on_search_changed)
+        self.search_entry.connect("activate", self.on_activate_first)
+        root.pack_start(self.search_entry, False, False, 0)
+
+        # Two clean rows of 6 category tabs (all readable ASCII codes, zero slow glyph raster in tabs)
+        tab_grid = Gtk.Grid(column_spacing=3, row_spacing=3, column_homogeneous=True)
+        self.cat_btns = {}
+        for i, (cid, clabel) in enumerate(CAT_ORDER):
+            b = Gtk.Button(label=clabel)
+            b.get_style_context().add_class("tab-btn")
+            b.set_tooltip_text(cid)
+            b.connect("clicked", lambda _b, k=cid: self.select_tab(k))
+            tab_grid.attach(b, i % 6, i // 6, 1, 1)
+            self.cat_btns[cid] = b
+        root.pack_start(tab_grid, False, False, 0)
+
+        self.sc = Gtk.ScrolledWindow()
+        self.sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.grid_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.sc.add(self.grid_box)
+        root.pack_start(self.sc, True, True, 0)
+
+        self.pager = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.prev_btn = Gtk.Button(label="< PREV")
+        self.prev_btn.connect("clicked", lambda *_: self.turn_page(-1))
+        self.page_lbl = Gtk.Label(label="")
+        self.page_lbl.get_style_context().add_class("muted")
+        self.next_btn = Gtk.Button(label="NEXT >")
+        self.next_btn.connect("clicked", lambda *_: self.turn_page(1))
+        self.pager.pack_start(self.prev_btn, False, False, 0)
+        self.pager.pack_start(self.page_lbl, True, True, 0)
+        self.pager.pack_end(self.next_btn, False, False, 0)
+        root.pack_start(self.pager, False, False, 0)
+
+        self.show_all()
+        self.select_tab(self.cur_tab)
+        self.present_with_time(Gdk.CURRENT_TIME)
+        self.search_entry.grab_focus()
+
+    def apply_css(self) -> None:
+        st = self.st
+        css = f"""
+        * {{ border-radius: 0px; font-family: "JetBrains Mono", "Noto Color Emoji", sans-serif; }}
+        .app-root {{ background: {st["bg"]}; color: {st["ink"]}; padding: 10px; }}
+        entry {{ background: {st["surface"]}; color: {st["ink"]}; border: 2px solid {st["ink"]}; padding: 6px 8px; font-size: 11px; font-weight: 700; }}
+        button {{ background: {st["surface"]}; color: {st["ink"]}; border: 2px solid {st["ink"]}; padding: 4px 6px; font-weight: 700; font-size: 10px; }}
+        button:hover {{ background: {st["accent"]}; color: #121212; }}
+        .tab-btn {{ padding: 4px 2px; font-size: 10px; }}
+        .btn-active {{ background: {st["accent"]}; color: #121212; }}
+        .sym-btn {{ padding: 2px; font-size: 17px; min-width: 44px; min-height: 36px; }}
+        .muted {{ color: {st["muted"]}; font-size: 10px; font-weight: 700; }}
+        """
+        prov = Gtk.CssProvider()
+        prov.load_from_data(scale_css(css).encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def select_tab(self, tab_id: str) -> None:
+        self.cur_tab = tab_id
+        self.page = 0
+        for cid, btn in self.cat_btns.items():
+            ctx = btn.get_style_context()
+            ctx.add_class("btn-active") if cid == tab_id else ctx.remove_class("btn-active")
+        self.render_grid()
+
+    def on_search_changed(self, *_) -> None:
+        self.page = 0
+        self.render_grid()
+
+    def turn_page(self, delta: int) -> None:
+        self.page = max(0, self.page + delta)
+        self.render_grid()
+
+    def on_activate_first(self, *_) -> None:
+        if self.first_result:
+            ch, name = self.first_result
+            if self.cur_tab != "CLIPBOARD":
+                save_recent(ch, name)
+            copy_text(ch, ch if self.cur_tab != "CLIPBOARD" else ch[:24])
+            Gtk.main_quit()
+
+    def render_grid(self) -> None:
+        for child in self.grid_box.get_children():
+            self.grid_box.remove(child)
+        self.first_result = None
+
+        q = self.search_entry.get_text().strip().lower()
+        if self.cur_tab == "CLIPBOARD" and not q:
+            self.pager.hide()
+            clips = load_json(CLIP_FILE, [])
+            if not clips:
+                lbl = Gtk.Label(label="CLIPBOARD HISTORY EMPTY")
+                lbl.get_style_context().add_class("muted")
+                self.grid_box.pack_start(lbl, False, False, 0)
+            else:
+                self.first_result = (clips[0], "CLIP")
+                for item in clips:
+                    preview = " ".join(item.splitlines())[:50]
+                    b = Gtk.Button(label=preview)
+                    b.get_child().set_xalign(0.0)
+                    b.connect("clicked", lambda _b, txt=item: (copy_text(txt, preview[:24]), Gtk.main_quit()))
+                    self.grid_box.pack_start(b, False, False, 0)
+            self.grid_box.show_all()
+            return
+
+        if q:
+            words = q.split()
+            all_items = []
+            for cat_name in ["SYMBOLS", "SMILEYS", "PEOPLE", "ANIMALS", "FOOD", "TRAVEL", "ACTIVITIES", "OBJECTS", "EMOJI SYM", "FLAGS"]:
+                for ch, name in self.emoji_db.get(cat_name, []):
+                    if all(w in name for w in words):
+                        all_items.append((ch, name))
+        elif self.cur_tab == "RECENTS":
+            all_items = [tuple(x) for x in load_json(RECENT_FILE, [])]
+        else:
+            all_items = [tuple(x) for x in self.emoji_db.get(self.cur_tab, [])]
+
+        total = len(all_items)
+        if total == 0:
+            self.pager.hide()
+            lbl = Gtk.Label(label="NO MATCH" if q else "NO RECENTS YET")
+            lbl.get_style_context().add_class("muted")
+            self.grid_box.pack_start(lbl, False, False, 0)
+            self.grid_box.show_all()
+            return
+
+        max_page = max(0, (total - 1) // PER_PAGE)
+        self.page = min(self.page, max_page)
+        slice_items = all_items[self.page * PER_PAGE : (self.page + 1) * PER_PAGE]
+        self.first_result = slice_items[0]
+
+        grid = Gtk.Grid(column_spacing=4, row_spacing=4, column_homogeneous=True)
+        for i, (ch, name) in enumerate(slice_items):
+            b = Gtk.Button(label=ch)
+            b.set_tooltip_text(name)
+            b.get_style_context().add_class("sym-btn")
+            b.connect("clicked", lambda _b, s=ch, n=name: (save_recent(s, n), copy_text(s, f"{s} {n}"), Gtk.main_quit()))
+            grid.attach(b, i % 8, i // 8, 1, 1)
+        self.grid_box.pack_start(grid, False, False, 0)
+        self.grid_box.show_all()
+
+        if max_page > 0:
+            self.page_lbl.set_text(f"{'SEARCH' if q else self.cur_tab} // PAGE {self.page + 1}/{max_page + 1} ({total})")
+            self.prev_btn.set_sensitive(self.page > 0)
+            self.next_btn.set_sensitive(self.page < max_page)
+            self.pager.show_all()
+        else:
+            self.pager.hide()
+
+
+if __name__ == "__main__":
+    arg = sys.argv[1] if len(sys.argv) > 1 else "SMILEYS"
+    SymbolsPicker(start_tab=arg)
+    Gtk.main()

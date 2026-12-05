@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""My-OS Task Manager — Lightweight Instrument Resource Monitor."""
+import json
+import os
+import pwd
+import signal
+import sys
+
+sys.path.insert(0, "/usr/local/lib")
+try:
+    from myos_scale import apply_window_scale, scale_css
+except Exception:
+    scale_css = lambda s, _=None: s
+    apply_window_scale = lambda w, ww, hh, _=None: w.set_default_size(ww, hh)
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
+
+HOME = os.path.expanduser("~")
+CFG_DIR = os.path.join(HOME, ".config", "myos")
+STYLES_JSON = "/usr/share/myos/styles.json"
+
+
+def load_style() -> dict:
+    with open(STYLES_JSON, "r", encoding="utf-8") as f:
+        styles = json.load(f)
+    p = os.path.join(CFG_DIR, "style")
+    name = open(p, encoding="utf-8").read().strip() if os.path.exists(p) else "bauhaus-paper"
+    return styles.get(name, styles["bauhaus-paper"])
+
+
+class TaskManager(Gtk.Window):
+    def __init__(self) -> None:
+        super().__init__(title="MY-OS // TASKS")
+        self.st = load_style()
+        apply_window_scale(self, 640, 440)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.prev_total = 0
+        self.prev_idle = 0
+        self.prev_proc = {}
+
+        self.apply_css()
+        self.connect("destroy", Gtk.main_quit)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.get_style_context().add_class("app-root")
+        self.add(root)
+
+        cards = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.cpu_lbl = Gtk.Label(label="CPU: --%")
+        self.cpu_lbl.set_xalign(0)
+        self.cpu_bar = Gtk.ProgressBar()
+        cbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        cbox.get_style_context().add_class("card")
+        cbox.pack_start(self.cpu_lbl, False, False, 0)
+        cbox.pack_start(self.cpu_bar, False, False, 0)
+
+        self.mem_lbl = Gtk.Label(label="MEM: -- / --")
+        self.mem_lbl.set_xalign(0)
+        self.mem_bar = Gtk.ProgressBar()
+        mbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        mbox.get_style_context().add_class("card")
+        mbox.pack_start(self.mem_lbl, False, False, 0)
+        mbox.pack_start(self.mem_bar, False, False, 0)
+
+        self.load_lbl = Gtk.Label(label="LOAD: --")
+        self.load_lbl.set_xalign(0)
+        lbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        lbox.get_style_context().add_class("card")
+        lbox.pack_start(self.load_lbl, True, True, 0)
+
+        cards.pack_start(cbox, True, True, 0)
+        cards.pack_start(mbox, True, True, 0)
+        cards.pack_start(lbox, False, False, 0)
+        root.pack_start(cards, False, False, 0)
+
+        self.store = Gtk.ListStore(int, str, float, float, str)
+        self.tree = Gtk.TreeView(model=self.store)
+        for idx, (col_title, fmt_idx, width) in enumerate([
+            ("PID", 0, 68), ("USER", 1, 86), ("CPU%", 2, 66), ("MEM MB", 3, 76), ("COMMAND", 4, 280)
+        ]):
+            rnd = Gtk.CellRendererText()
+            if idx in (2, 3):
+                col = Gtk.TreeViewColumn(col_title, rnd)
+                col.set_cell_data_func(
+                    rnd,
+                    lambda _c, cell, model, it, col_i: cell.set_property("text", f"{model[it][col_i]:.1f}"),
+                    fmt_idx,
+                )
+            else:
+                col = Gtk.TreeViewColumn(col_title, rnd, text=fmt_idx)
+            col.set_min_width(width)
+            col.set_sort_column_id(fmt_idx)
+            self.tree.append_column(col)
+
+        sc = Gtk.ScrolledWindow()
+        sc.add(self.tree)
+        tframe = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        tframe.get_style_context().add_class("card")
+        tframe.pack_start(sc, True, True, 0)
+        root.pack_start(tframe, True, True, 0)
+
+        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        ref_b = Gtk.Button(label="REFRESH")
+        ref_b.connect("clicked", lambda *_: self.update_stats())
+        term_b = Gtk.Button(label="END PROCESS")
+        term_b.connect("clicked", lambda *_: self.kill_selected(signal.SIGTERM))
+        kill_b = Gtk.Button(label="FORCE KILL")
+        kill_b.get_style_context().add_class("btn-danger")
+        kill_b.connect("clicked", lambda *_: self.kill_selected(signal.SIGKILL))
+        btns.pack_start(ref_b, False, False, 0)
+        btns.pack_end(kill_b, False, False, 0)
+        btns.pack_end(term_b, False, False, 0)
+        root.pack_start(btns, False, False, 0)
+
+        self.show_all()
+        self.update_stats()
+        GLib.timeout_add_seconds(2, self.on_tick)
+
+    def apply_css(self) -> None:
+        st = self.st
+        css = f"""
+        * {{ border-radius: 0px; font-family: "JetBrains Mono", monospace; font-size: 11px; }}
+        .app-root {{ background: {st["bg"]}; color: {st["ink"]}; padding: 12px; }}
+        .card {{ background: {st["surface"]}; border: 2px solid {st["ink"]}; padding: 8px; }}
+        progressbar trough {{ background: {st["stone"]}; border: 1px solid {st["ink"]}; min-height: 10px; }}
+        progressbar progress {{ background: {st["accent"]}; }}
+        treeview.view {{ background: {st["surface"]}; color: {st["ink"]}; }}
+        treeview.view:selected {{ background: {st["accent"]}; color: #121212; }}
+        treeview.view header button {{ background: {st["stone"]}; color: {st["ink"]}; border: 1px solid {st["ink"]}; font-weight: 700; }}
+        button {{ background: {st["surface"]}; color: {st["ink"]}; border: 2px solid {st["ink"]}; padding: 5px 12px; font-weight: 700; }}
+        button:hover {{ background: {st["accent"]}; color: #121212; }}
+        .btn-danger {{ background: {st["primary"]}; color: #FFFFFF; }}
+        """
+        prov = Gtk.CssProvider()
+        prov.load_from_data(scale_css(css).encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def on_tick(self) -> bool:
+        self.update_stats()
+        return True
+
+    def update_stats(self) -> None:
+        with open("/proc/stat", "r", encoding="utf-8") as f:
+            vals = [int(x) for x in f.readline().split()[1:]]
+        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+        total = sum(vals)
+        dt = max(1, total - self.prev_total)
+        didle = max(0, idle - self.prev_idle)
+        cpu_pct = max(0.0, min(100.0, 100.0 * (dt - didle) / dt)) if self.prev_total else 0.0
+        self.prev_total, self.prev_idle = total, idle
+        self.cpu_lbl.set_text(f"CPU: {cpu_pct:.1f}%")
+        self.cpu_bar.set_fraction(cpu_pct / 100.0)
+
+        mi = {}
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                mi[k] = int(v.strip().split()[0])
+        tot_mb = mi.get("MemTotal", 1) / 1024.0
+        avail_mb = mi.get("MemAvailable", 0) / 1024.0
+        used_mb = max(0.0, tot_mb - avail_mb)
+        self.mem_lbl.set_text(f"MEM: {used_mb:.0f} / {tot_mb:.0f} MB")
+        self.mem_bar.set_fraction(min(1.0, used_mb / max(1.0, tot_mb)))
+
+        load = open("/proc/loadavg", encoding="utf-8").read().split()[:3]
+        self.load_lbl.set_text(f"LOAD: {' '.join(load)}")
+
+        sel = self.tree.get_selection()
+        model, it = sel.get_selected()
+        sel_pid = model[it][0] if it else None
+
+        rows = []
+        new_proc = {}
+        ncpu = os.cpu_count() or 1
+        page_mb = os.sysconf("SC_PAGESIZE") / (1024.0 * 1024.0)
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            try:
+                stat = open(f"/proc/{pid}/stat", encoding="utf-8").read()
+                rp = stat.rfind(")")
+                comm = stat[stat.find("(") + 1 : rp]
+                fields = stat[rp + 2 :].split()
+                utime, stime = int(fields[11]), int(fields[12])
+                rss_pages = int(fields[21])
+                ptime = utime + stime
+                new_proc[pid] = ptime
+                p_cpu = 0.0
+                if pid in self.prev_proc and dt > 0:
+                    p_cpu = 100.0 * ncpu * max(0, ptime - self.prev_proc[pid]) / dt
+                mem_mb = rss_pages * page_mb
+                st_uid = os.stat(f"/proc/{pid}").st_uid
+                try:
+                    uname = pwd.getpwuid(st_uid).pw_name
+                except KeyError:
+                    uname = str(st_uid)
+                cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\x00", b" ").decode("utf-8", "ignore").strip()
+                rows.append((pid, uname, p_cpu, mem_mb, cmd[:64] or comm))
+            except (OSError, IndexError, ValueError):
+                continue
+
+        self.prev_proc = new_proc
+        rows.sort(key=lambda r: (r[2], r[3]), reverse=True)
+        self.store.clear()
+        for r in rows[:80]:
+            it_new = self.store.append(list(r))
+            if r[0] == sel_pid:
+                sel.select_iter(it_new)
+
+    def kill_selected(self, sig: int) -> None:
+        model, it = self.tree.get_selection().get_selected()
+        if not it:
+            return
+        pid = model[it][0]
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+        GLib.timeout_add(300, lambda: (self.update_stats(), False)[1])
+
+
+if __name__ == "__main__":
+    TaskManager()
+    Gtk.main()

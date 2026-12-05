@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Install My-OS
+GenericName=Storage Installer
+Comment=Install My-OS to internal or external storage
+Exec=myos-install
+Icon=/usr/share/myos/icons/install.svg
+Terminal=false
+Categories=System;Settings;
+Keywords=install;disk;partition;setup;usb;
+StartupNotify=true

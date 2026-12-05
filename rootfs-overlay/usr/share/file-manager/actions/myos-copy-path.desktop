@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Action
+Name=Copy Full Path
+Tooltip=Copy absolute path of selected file/folder to clipboard
+Icon=edit-copy
+Profiles=on_any;
+
+[X-Action-Profile on_any]
+Name=Copy Path
+SelectionCount==1
+Exec=sh -c 'printf "%s" "$1" | xclip -selection clipboard && notify-send -a MY-OS "COPIED PATH" "$1"' _ %f

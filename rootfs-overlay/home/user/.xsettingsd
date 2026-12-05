@@ -1,0 +1,10 @@
+Net/ThemeName "Adwaita"
+Net/IconThemeName "Papirus-Light"
+Gtk/FontName "Inter 9.5"
+Gtk/CursorThemeName "Adwaita"
+Gtk/CursorThemeSize 24
+Gtk/ApplicationPreferDarkTheme 0
+Xft/Antialias 1
+Xft/Hinting 1
+Xft/HintStyle "hintslight"
+Xft/RGBA "rgb"

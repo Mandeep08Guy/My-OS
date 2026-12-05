@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_menu xmlns="http://openbox.org/3.4/menu">
+  <menu id="root-menu" label="MY-OS">
+    <item label="Chromium">
+      <action name="Execute"><command>myos-browser</command></action>
+    </item>
+    <item label="Terminal">
+      <action name="Execute"><command>myos-terminal</command></action>
+    </item>
+    <item label="Files">
+      <action name="Execute"><command>pcmanfm</command></action>
+    </item>
+    <item label="Trash &amp; Restore">
+      <action name="Execute"><command>myos-trash</command></action>
+    </item>
+    <item label="Editor">
+      <action name="Execute"><command>mousepad</command></action>
+    </item>
+    <item label="Apps &amp; Search">
+      <action name="Execute"><command>myos-launcher</command></action>
+    </item>
+    <separator/>
+    <item label="Quick Panel">
+      <action name="Execute"><command>myos-quickpanel</command></action>
+    </item>
+    <item label="Notifications">
+      <action name="Execute"><command>myos-notif</command></action>
+    </item>
+    <item label="Styles &amp; Settings">
+      <action name="Execute"><command>myos-settings</command></action>
+    </item>
+    <item label="Shortcuts Guide">
+      <action name="Execute"><command>myos-keys</command></action>
+    </item>
+    <item label="Capture">
+      <action name="Execute"><command>myos-capture</command></action>
+    </item>
+    <item label="Task Manager">
+      <action name="Execute"><command>myos-tasks</command></action>
+    </item>
+    <item label="Emojis &amp; Clipboard">
+      <action name="Execute"><command>myos-symbols</command></action>
+    </item>
+    <item label="Sysinfo">
+      <action name="Execute"><command>myos-terminal -x sh -c "myos-sysinfo; printf '\n[ENTER] '; read _"</command></action>
+    </item>
+    <separator/>
+    <item label="Lock">
+      <action name="Execute"><command>myos-lock</command></action>
+    </item>
+    <item label="Power">
+      <action name="Execute"><command>myos-power</command></action>
+    </item>
+  </menu>
+</openbox_menu>

@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""My-OS Universal MPRIS2 Media Player controller (Chromium, VLC, MPV, Spotify, etc.)."""
+import json
+import sys
+from gi.repository import Gio, GLib
+
+MPRIS_PREFIX = "org.mpris.MediaPlayer2."
+MPRIS_PATH = "/org/mpris/MediaPlayer2"
+PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
+ROOT_IFACE = "org.mpris.MediaPlayer2"
+
+
+def _bus():
+    return Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+
+def list_players() -> list[dict]:
+    players: list[dict] = []
+    try:
+        conn = _bus()
+        res = conn.call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "ListNames",
+            None,
+            GLib.VariantType("(as)"),
+            Gio.DBusCallFlags.NONE,
+            1500,
+            None,
+        )
+        names = [n for n in res.unpack()[0] if n.startswith(MPRIS_PREFIX)]
+    except Exception:
+        return players
+
+    for bus_name in names:
+        try:
+            props_v = conn.call_sync(
+                bus_name,
+                MPRIS_PATH,
+                "org.freedesktop.DBus.Properties",
+                "GetAll",
+                GLib.Variant("(s)", (PLAYER_IFACE,)),
+                GLib.VariantType("(a{sv})"),
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            props = props_v.unpack()[0]
+            ident = bus_name[len(MPRIS_PREFIX):].split(".")[0]
+            try:
+                id_v = conn.call_sync(
+                    bus_name,
+                    MPRIS_PATH,
+                    "org.freedesktop.DBus.Properties",
+                    "Get",
+                    GLib.Variant("(ss)", (ROOT_IFACE, "Identity")),
+                    GLib.VariantType("(v)"),
+                    Gio.DBusCallFlags.NONE,
+                    800,
+                    None,
+                )
+                ident = str(id_v.unpack()[0] or ident)
+            except Exception:
+                pass
+            meta = props.get("Metadata") or {}
+            title = str(meta.get("xesam:title") or "").strip()
+            raw_art = meta.get("xesam:artist")
+            if isinstance(raw_art, (list, tuple)):
+                artist = ", ".join(str(a) for a in raw_art if a)
+            else:
+                artist = str(raw_art or "")
+            status = str(props.get("PlaybackStatus") or "Stopped")
+            if status == "Stopped" and not title:
+                continue
+            players.append({
+                "bus": bus_name,
+                "app": ident,
+                "status": status,
+                "title": title or ident,
+                "artist": artist.strip(),
+                "can_prev": bool(props.get("CanGoPrevious", True)),
+                "can_next": bool(props.get("CanGoNext", True)),
+            })
+        except Exception:
+            continue
+
+    players.sort(key=lambda p: (0 if p["status"] == "Playing" else (1 if p["status"] == "Paused" else 2), p["app"]))
+    return players
+
+
+def send_action(action: str, bus_name: str | None = None) -> bool:
+    method_map = {
+        "play-pause": "PlayPause",
+        "playpause": "PlayPause",
+        "play": "Play",
+        "pause": "Pause",
+        "next": "Next",
+        "prev": "Previous",
+        "previous": "Previous",
+        "stop": "Stop",
+    }
+    method = method_map.get(action.lower())
+    if not method:
+        return False
+    if not bus_name:
+        pl = list_players()
+        if not pl:
+            return False
+        bus_name = pl[0]["bus"]
+    try:
+        conn = _bus()
+        conn.call_sync(
+            bus_name,
+            MPRIS_PATH,
+            PLAYER_IFACE,
+            method,
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            1500,
+            None,
+        )
+        return True
+    except Exception:
+        return False
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "status":
+        print(json.dumps(list_players()))
+    else:
+        tgt = sys.argv[2] if len(sys.argv) > 2 else None
+        ok = send_action(cmd, tgt)
+        raise SystemExit(0 if ok else 1)

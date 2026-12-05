@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MY-OS</title>
+  <style>
+    :root {
+      --bg: #eae5d7;
+      --surface: #f6f2e8;
+      --stone: #dfd9c8;
+      --grid: #dcd6c5;
+      --ink: #121212;
+      --muted: #5c584f;
+      --red: #dc3b26;
+      --ochre: #e6a817;
+      --blue: #1e50b5;
+      --green: #1d8a4e;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background-color: var(--bg);
+      background-image:
+        linear-gradient(to right, var(--grid) 1px, transparent 1px),
+        linear-gradient(to bottom, var(--grid) 1px, transparent 1px);
+      background-size: 48px 48px;
+      color: var(--ink);
+      font-family: "JetBrains Mono", "Inter", monospace;
+    }
+    .instrument {
+      width: 100%;
+      max-width: 660px;
+      background: var(--surface);
+      border: 2px solid var(--ink);
+      box-shadow: 6px 6px 0 var(--ink);
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 16px;
+      background: var(--stone);
+      border-bottom: 2px solid var(--ink);
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 0.9rem;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+    }
+    .marks {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .m-sq { width: 12px; height: 12px; background: var(--red); border: 2px solid var(--ink); }
+    .m-ci { width: 12px; height: 12px; border-radius: 50%; background: var(--ochre); border: 2px solid var(--ink); }
+    .m-bl { width: 12px; height: 12px; background: var(--blue); border: 2px solid var(--ink); }
+    .telemetry {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      font-size: 0.85rem;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+    .date-tag { color: var(--muted); font-weight: 600; }
+    .net {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 8px;
+      background: var(--surface);
+      border: 2px solid var(--ink);
+      font-size: 0.72rem;
+      letter-spacing: 0.06em;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      background: var(--green);
+      border: 1px solid var(--ink);
+    }
+    .dot.off { background: var(--red); }
+
+    .body {
+      padding: 20px 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .cmd-row {
+      display: flex;
+      border: 2px solid var(--ink);
+      box-shadow: 4px 4px 0 var(--ink);
+      background: var(--surface);
+    }
+    .cmd-prompt {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 44px;
+      background: var(--ochre);
+      border-right: 2px solid var(--ink);
+      font-weight: 700;
+      font-size: 1rem;
+      user-select: none;
+    }
+    .cmd-input {
+      flex: 1;
+      min-width: 0;
+      border: none;
+      outline: none;
+      background: var(--surface);
+      color: var(--ink);
+      padding: 12px 14px;
+      font-family: inherit;
+      font-size: 0.96rem;
+      font-weight: 500;
+    }
+    .cmd-input::placeholder { color: var(--muted); }
+    .cmd-btn {
+      border: none;
+      border-left: 2px solid var(--ink);
+      background: var(--red);
+      color: var(--surface);
+      padding: 0 20px;
+      font-family: inherit;
+      font-size: 0.88rem;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      cursor: pointer;
+    }
+    .cmd-btn:hover { background: var(--ink); }
+    .cmd-btn:active { background: var(--blue); }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+    }
+    .tile {
+      display: flex;
+      flex-direction: column;
+      text-decoration: none;
+      color: var(--ink);
+      background: var(--surface);
+      border: 2px solid var(--ink);
+      box-shadow: 4px 4px 0 var(--ink);
+      transition: transform 0.08s linear, box-shadow 0.08s linear, background-color 0.08s linear;
+    }
+    .tile:hover {
+      transform: translate(-2px, -2px);
+      box-shadow: 6px 6px 0 var(--ink);
+      background: var(--ochre);
+    }
+    .tile:active {
+      transform: translate(2px, 2px);
+      box-shadow: 2px 2px 0 var(--ink);
+    }
+    .bar { height: 7px; border-bottom: 2px solid var(--ink); }
+    .b-red { background: var(--red); }
+    .b-blue { background: var(--blue); }
+    .b-ink { background: var(--ink); }
+    .b-ochre { background: var(--ochre); }
+    .tile-inner {
+      padding: 11px 12px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .idx {
+      font-size: 0.72rem;
+      font-weight: 700;
+      color: var(--muted);
+      letter-spacing: 0.08em;
+    }
+    .tile:hover .idx { color: var(--ink); }
+    .label {
+      font-family: "Inter", "JetBrains Mono", sans-serif;
+      font-size: 0.88rem;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+    }
+  </style>
+</head>
+<body>
+  <main class="instrument">
+    <header class="header">
+      <div class="brand">
+        <span class="marks" aria-hidden="true">
+          <span class="m-sq"></span>
+          <span class="m-ci"></span>
+          <span class="m-bl"></span>
+        </span>
+        <span>MY-OS</span>
+      </div>
+      <div class="telemetry">
+        <span id="clock">00:00</span>
+        <span id="date" class="date-tag">00.00.00</span>
+        <span class="net"><span id="net-dot" class="dot"></span><span id="net-txt">NET</span></span>
+      </div>
+    </header>
+
+    <section class="body">
+      <form id="cmd-form" class="cmd-row" autocomplete="off">
+        <span class="cmd-prompt">&gt;</span>
+        <input id="cmd-input" class="cmd-input" type="text" placeholder="URL / QUERY" autofocus />
+        <button class="cmd-btn" type="submit">GO</button>
+      </form>
+
+      <nav class="grid">
+        <a class="tile" href="https://duckduckgo.com">
+          <span class="bar b-red"></span>
+          <span class="tile-inner">
+            <span class="idx">01</span>
+            <span class="label">DuckDuckGo</span>
+          </span>
+        </a>
+        <a class="tile" href="https://www.google.com">
+          <span class="bar b-blue"></span>
+          <span class="tile-inner">
+            <span class="idx">02</span>
+            <span class="label">Google</span>
+          </span>
+        </a>
+        <a class="tile" href="https://github.com">
+          <span class="bar b-ink"></span>
+          <span class="tile-inner">
+            <span class="idx">03</span>
+            <span class="label">GitHub</span>
+          </span>
+        </a>
+        <a class="tile" href="https://www.wikipedia.org">
+          <span class="bar b-ochre"></span>
+          <span class="tile-inner">
+            <span class="idx">04</span>
+            <span class="label">Wikipedia</span>
+          </span>
+        </a>
+      </nav>
+    </section>
+  </main>
+
+  <script>
+    function syncStatus() {
+      const d = new Date();
+      const hh = String(d.getHours()).padStart(2, '0');
+      const mm = String(d.getMinutes()).padStart(2, '0');
+      const dd = String(d.getDate()).padStart(2, '0');
+      const mo = String(d.getMonth() + 1).padStart(2, '0');
+      const yy = String(d.getFullYear()).slice(-2);
+      document.getElementById('clock').textContent = hh + ':' + mm;
+      document.getElementById('date').textContent = dd + '.' + mo + '.' + yy;
+      const online = navigator.onLine;
+      document.getElementById('net-dot').className = online ? 'dot' : 'dot off';
+      document.getElementById('net-txt').textContent = online ? 'ON' : 'OFF';
+    }
+    syncStatus();
+    setInterval(syncStatus, 5000);
+    window.addEventListener('online', syncStatus);
+    window.addEventListener('offline', syncStatus);
+
+    document.getElementById('cmd-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      const raw = document.getElementById('cmd-input').value.trim();
+      if (!raw) return;
+      if (/^https?:\/\//i.test(raw) || /^file:\/\//i.test(raw)) {
+        window.location.href = raw;
+      } else if (/^[^\s]+\.[^\s]{2,}$/.test(raw) || /^localhost(:\d+)?(\/.*)?$/i.test(raw)) {
+        window.location.href = 'https://' + raw;
+      } else {
+        window.location.href = 'https://duckduckgo.com/?q=' + encodeURIComponent(raw);
+      }
+    });
+  </script>
+</body>
+</html>

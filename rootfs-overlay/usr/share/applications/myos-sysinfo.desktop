@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Sysinfo
+Exec=myos-terminal -x sh -c "myos-sysinfo; printf '\n[ENTER] '; read _"
+Icon=computer
+Terminal=false
+Type=Application
+Categories=System;
+StartupNotify=true

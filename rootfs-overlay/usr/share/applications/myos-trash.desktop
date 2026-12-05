@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Trash & Restore
+Comment=View, restore, or permanently delete trashed files
+Exec=myos-trash
+Icon=user-trash
+Categories=System;Utility;FileManager;
+Keywords=trash;restore;recover;bin;delete;
+StartupNotify=false
