@@ -115,3 +115,12 @@ Flash `dist/My-OS-x86_64.iso` using **Rufus**, **balenaEtcher**, or **Ventoy**. 
 
 - **Live Username:** `user`
 - **Live Password:** `user` *(changeable in **Settings -> 05 USERS & TIME** or during disk installation)*
+
+---
+
+## Known Notes
+
+- **Shrinking NTFS Partitions:** `ntfsresize` sets the NTFS dirty flag after shrinking so Windows runs `chkdsk` on next boot. If a shrunk NTFS partition fails to mount in Linux (`wrong fs type, bad option, bad superblock`) or appears uninitialized in Windows, clear the dirty flag from Linux without formatting:
+  ```bash
+  sudo ntfsfix -d /dev/<partition>
+  ```
