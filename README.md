@@ -120,7 +120,7 @@ Flash `dist/My-OS-x86_64.iso` using **Rufus**, **balenaEtcher**, or **Ventoy**. 
 
 ## Known Notes
 
-- **Shrinking NTFS Partitions:** `ntfsresize` sets the NTFS dirty flag after shrinking so Windows runs `chkdsk` on next boot. If a shrunk NTFS partition fails to mount in Linux (`wrong fs type, bad option, bad superblock`) or appears uninitialized in Windows, clear the dirty flag from Linux without formatting:
+- **Shrinking NTFS Partitions:** `ntfsresize` sets the NTFS dirty flag after shrinking so Windows runs `chkdsk` on next boot. If a shrunk NTFS partition fails to mount (`wrong fs type, bad option, bad superblock`) or appears uninitialized in Windows, clear the dirty flag directly from the **My-OS live USB** (or any Linux terminal) without formatting:
   ```bash
   sudo ntfsfix -d /dev/<partition>
   ```
